@@ -2849,6 +2849,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "datasets" },
+    { name = "httpx2" },
     { name = "langchain-google-vertexai" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -2873,6 +2874,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=5.1.0" },
+    { name = "httpx2", specifier = ">=2.12.0,<3" },
     { name = "langchain-google-vertexai", specifier = ">=3.3.0,<4.0.0" },
     { name = "numpy", specifier = ">=2.4.6" },
     { name = "openai", specifier = ">=3.60.0" },

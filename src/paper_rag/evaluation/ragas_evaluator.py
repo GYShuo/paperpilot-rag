@@ -1,11 +1,11 @@
 import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import Any, Literal
 
-from openai import AsyncOpenAI, RateLimitError
+from openai import AsyncOpenAI, DefaultAsyncHttpx2Client, RateLimitError
 from ragas.embeddings import HuggingFaceEmbeddings
 from ragas.llms import llm_factory
 from ragas.metrics.collections import (
@@ -16,6 +16,7 @@ from ragas.metrics.collections import (
 )
 
 from paper_rag.evaluation.evaluation_config import EvaluationConfig
+from paper_rag.evaluation.token_usage import TokenUsage, TokenUsageTracker
 
 MetricStatus = Literal["ok", "skipped", "error"]
 
@@ -52,12 +53,13 @@ class RagasSample:
 
 @dataclass(frozen=True)
 class MetricScore:
-    """Score and execution status of one metric."""
+    """Score, execution status, and API usage of one metric."""
 
     value: float | None
     status: MetricStatus
     latency_seconds: float
     reason: str | None = None
+    token_usage: TokenUsage = field(default_factory=TokenUsage)
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,7 @@ class RagasScores:
     context_recall: MetricScore
 
     total_seconds: float
+    total_token_usage: TokenUsage = field(default_factory=TokenUsage)
 
     def as_dict(self) -> dict[str, MetricScore]:
         return {
@@ -165,101 +168,106 @@ class RagasEvaluator:
         answer_relevancy: AnswerRelevancy,
         context_precision: ContextPrecision,
         context_recall: ContextRecall,
+        usage_tracker: TokenUsageTracker | None = None,
     ) -> None:
         self.faithfulness = faithfulness
         self.answer_relevancy = answer_relevancy
         self.context_precision = context_precision
         self.context_recall = context_recall
+        self.usage_tracker = usage_tracker or TokenUsageTracker()
 
     async def evaluate(
         self,
         sample: RagasSample,
     ) -> RagasScores:
-        """Evaluate applicable metrics sequentially."""
+        """Evaluate applicable metrics and collect their API token usage."""
 
-        start = perf_counter()
+        with self.usage_tracker.evaluation_scope() as usage_session:
+            start = perf_counter()
+            contexts = list(sample.retrieved_contexts)
+            rate_limited = False
 
-        contexts = list(sample.retrieved_contexts)
+            async def run_metric(
+                metric_name: str,
+                metric: Any,
+                **kwargs: Any,
+            ) -> MetricScore:
+                nonlocal rate_limited
 
-        rate_limited = False
+                if rate_limited:
+                    return skipped_score("rate_limit_previous_metric")
 
-        async def run_metric(
-            metric: Any,
-            **kwargs: Any,
-        ) -> MetricScore:
-            nonlocal rate_limited
+                with self.usage_tracker.metric_scope(metric_name):
+                    score = await score_metric(metric, **kwargs)
 
-            if rate_limited:
-                return skipped_score("rate_limit_previous_metric")
+                if score.status == "error" and score.reason == "rate_limit":
+                    rate_limited = True
 
-            score = await score_metric(
-                metric,
-                **kwargs,
+                return replace(
+                    score,
+                    token_usage=usage_session.snapshot(metric_name),
+                )
+
+            # Faithfulness
+            if not sample.answerable:
+                faithfulness = skipped_score("model_abstained")
+            elif not contexts:
+                faithfulness = skipped_score("no_retrieved_contexts")
+            else:
+                faithfulness = await run_metric(
+                    "faithfulness",
+                    self.faithfulness,
+                    user_input=sample.user_input,
+                    response=sample.response,
+                    retrieved_contexts=contexts,
+                )
+
+            # Answer relevancy
+            if not sample.answerable:
+                answer_relevancy = skipped_score("model_abstained")
+            else:
+                answer_relevancy = await run_metric(
+                    "answer_relevancy",
+                    self.answer_relevancy,
+                    lower_bound=-1.0,
+                    user_input=sample.user_input,
+                    response=sample.response,
+                )
+
+            # Context precision and context recall
+            if sample.reference is None:
+                context_precision = skipped_score("no_eligible_reference")
+                context_recall = skipped_score("no_eligible_reference")
+
+            elif not contexts:
+                context_precision = empty_context_score()
+                context_recall = empty_context_score()
+
+            else:
+                context_precision = await run_metric(
+                    "context_precision",
+                    self.context_precision,
+                    user_input=sample.user_input,
+                    reference=sample.reference,
+                    retrieved_contexts=contexts,
+                )
+
+                context_recall = await run_metric(
+                    "context_recall",
+                    self.context_recall,
+                    user_input=sample.user_input,
+                    reference=sample.reference,
+                    retrieved_contexts=contexts,
+                )
+
+            return RagasScores(
+                faithfulness=faithfulness,
+                answer_relevancy=answer_relevancy,
+                context_precision=context_precision,
+                context_recall=context_recall,
+                total_seconds=perf_counter() - start,
+                total_token_usage=usage_session.total_usage(),
             )
-
-            if score.status == "error" and score.reason == "rate_limit":
-                rate_limited = True
-
-            return score
-
-        # Faithfulness
-        if not sample.answerable:
-            faithfulness = skipped_score("model_abstained")
-
-        elif not contexts:
-            faithfulness = skipped_score("no_retrieved_contexts")
-
-        else:
-            faithfulness = await run_metric(
-                self.faithfulness,
-                user_input=sample.user_input,
-                response=sample.response,
-                retrieved_contexts=contexts,
-            )
-
-        # Answer relevancy
-        if not sample.answerable:
-            answer_relevancy = skipped_score("model_abstained")
-
-        else:
-            answer_relevancy = await run_metric(
-                self.answer_relevancy,
-                lower_bound=-1.0,
-                user_input=sample.user_input,
-                response=sample.response,
-            )
-
-        # Context precision and context recall
-        if sample.reference is None:
-            context_precision = skipped_score("no_eligible_reference")
-            context_recall = skipped_score("no_eligible_reference")
-
-        elif not contexts:
-            context_precision = empty_context_score()
-            context_recall = empty_context_score()
-
-        else:
-            context_precision = await run_metric(
-                self.context_precision,
-                user_input=sample.user_input,
-                reference=sample.reference,
-                retrieved_contexts=contexts,
-            )
-
-            context_recall = await run_metric(
-                self.context_recall,
-                user_input=sample.user_input,
-                reference=sample.reference,
-                retrieved_contexts=contexts,
-            )
-
-        return RagasScores(
-            faithfulness=faithfulness,
-            answer_relevancy=answer_relevancy,
-            context_precision=context_precision,
-            context_recall=context_recall,
-            total_seconds=perf_counter() - start,
-        )
 
 
 @asynccontextmanager
@@ -268,11 +276,21 @@ async def create_ragas_evaluator(
 ) -> AsyncIterator[RagasEvaluator]:
     """Create an evaluator and manage its API client lifecycle."""
 
+    usage_tracker = TokenUsageTracker()
+
+    http_client = DefaultAsyncHttpx2Client(
+        event_hooks={
+            "request": [usage_tracker.on_request],
+            "response": [usage_tracker.on_response],
+        }
+    )
+
     async with AsyncOpenAI(
         api_key=config.llm_api_key.get_secret_value(),
         base_url=config.llm_base_url,
         timeout=config.llm_timeout,
         max_retries=config.llm_max_retries,
+        http_client=http_client,
     ) as client:
         llm = llm_factory(
             model=config.llm_model,
@@ -298,6 +316,7 @@ async def create_ragas_evaluator(
             ),
             context_precision=ContextPrecision(llm=llm),
             context_recall=ContextRecall(llm=llm),
+            usage_tracker=usage_tracker,
         )
 
         yield evaluator

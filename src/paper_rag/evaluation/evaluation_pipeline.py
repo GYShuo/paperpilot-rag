@@ -95,6 +95,7 @@ class EvaluationRecord:
             name: asdict(score) for name, score in self.ragas_scores.as_dict().items()
         }
         ragas_metrics["total_seconds"] = self.ragas_scores.total_seconds
+        ragas_metrics["total_token_usage"] = asdict(self.ragas_scores.total_token_usage)
 
         return {
             "schema_version": "1.0",
