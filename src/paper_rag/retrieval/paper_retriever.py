@@ -1,0 +1,232 @@
+from collections import defaultdict
+from collections.abc import Callable
+from typing import Literal
+
+import numpy as np
+
+from paper_rag.retrieval.bm25_retriever import BM25Retriever
+from paper_rag.retrieval.embedder import TextEmbedder
+from paper_rag.retrieval.hybrid_retriever import (
+    HybridRetriever,
+    RankedChunkLike,
+)
+from paper_rag.retrieval.windowed_dense_retriever import WindowedRetrievalResult
+from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
+from paper_rag.schemas import EmbeddingWindow, SentenceTokenChunk
+
+RetrievalMode = Literal["dense", "bm25", "hybrid"]
+
+
+class PaperRetriever:
+    """Retrieve V2 parent chunks within a known paper."""
+
+    def __init__(
+        self,
+        chunks: list[SentenceTokenChunk],
+        windows: list[EmbeddingWindow],
+        embeddings: np.ndarray,
+        encode_query: Callable[[str], np.ndarray],
+    ) -> None:
+        if not chunks or not windows:
+            raise ValueError("Parent chunks and windows cannot be empty.")
+
+        vectors = np.asarray(embeddings, dtype=np.float32)
+
+        if (
+            vectors.ndim != 2
+            or vectors.shape[0] != len(windows)
+            or vectors.shape[1] == 0
+        ):
+            raise ValueError("Invalid window embedding matrix shape.")
+
+        if not np.isfinite(vectors).all():
+            raise ValueError("Window embeddings contain invalid values.")
+
+        chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
+
+        if len(chunks_by_id) != len(chunks):
+            raise ValueError("Duplicate parent chunk IDs.")
+
+        splits = {chunk.split for chunk in chunks}
+
+        if len(splits) != 1:
+            raise ValueError("All chunks must belong to the same split.")
+
+        self.split = next(iter(splits))
+
+        chunks_by_paper = defaultdict(list)
+
+        for chunk in chunks:
+            chunks_by_paper[chunk.paper_id].append(chunk)
+
+        rows_by_paper = defaultdict(list)
+        covered_parent_ids = set()
+        seen_window_ids = set()
+
+        for row, window in enumerate(windows):
+            if window.window_id in seen_window_ids:
+                raise ValueError(f"Duplicate window ID: {window.window_id}")
+
+            seen_window_ids.add(window.window_id)
+
+            parent = chunks_by_id.get(window.parent_chunk_id)
+
+            if parent is None:
+                raise ValueError(f"Unknown parent chunk: {window.parent_chunk_id}")
+
+            if window.paper_id != parent.paper_id or window.split != parent.split:
+                raise ValueError(f"Window source mismatch: {window.window_id}")
+
+            rows_by_paper[window.paper_id].append(row)
+            covered_parent_ids.add(window.parent_chunk_id)
+
+        if covered_parent_ids != set(chunks_by_id):
+            raise ValueError("Some parent chunks have no embedding windows.")
+
+        self._chunks_by_id = chunks_by_id
+        self._chunks_by_paper = dict(chunks_by_paper)
+
+        self._rows_by_paper = {
+            paper_id: np.asarray(rows, dtype=np.int64)
+            for paper_id, rows in rows_by_paper.items()
+        }
+
+        self._windows = tuple(windows)
+        self._embeddings = vectors
+        self._encode_query = encode_query
+
+        self._bm25 = BM25Retriever()
+        self._bm25.build_index(chunks)
+
+        self._hybrid = HybridRetriever()
+
+    @classmethod
+    def from_store(
+        cls,
+        store: WindowedIndexStore,
+        embedder: TextEmbedder,
+        show_progress_bar: bool = True,
+    ) -> "PaperRetriever":
+        """Restore persisted embeddings without encoding the corpus again."""
+
+        chunks, windows, embeddings, manifest = store.load(
+            expected_model_name=embedder.model_name,
+            show_progress_bar=show_progress_bar,
+        )
+
+        if manifest["embedding_dimension"] != embedder.dimension:
+            raise ValueError("Embedding dimension does not match saved index.")
+
+        if manifest["max_sequence_length"] != embedder.max_seq_length:
+            raise ValueError("Model sequence length does not match saved index.")
+
+        return cls(
+            chunks=chunks,
+            windows=windows,
+            embeddings=embeddings,
+            encode_query=embedder.encode_query,
+        )
+
+    @property
+    def paper_ids(self) -> frozenset[str]:
+        return frozenset(self._chunks_by_paper)
+
+    def _rank_dense(
+        self,
+        paper_id: str,
+        question: str,
+    ) -> list[WindowedRetrievalResult]:
+        """Rank every parent chunk by its highest-scoring window."""
+
+        query = np.asarray(
+            self._encode_query(question),
+            dtype=np.float32,
+        )
+
+        expected_shape = (self._embeddings.shape[1],)
+
+        if query.shape != expected_shape:
+            raise ValueError("Query embedding dimension mismatch.")
+
+        if not np.isfinite(query).all():
+            raise ValueError("Query embedding contains invalid values.")
+
+        rows = self._rows_by_paper[paper_id]
+
+        scores = self._embeddings[rows] @ query
+
+        if not np.isfinite(scores).all():
+            raise ValueError("Dense retrieval produced invalid scores.")
+
+        order = np.argsort(-scores, kind="stable")
+
+        results = []
+        seen_parent_ids = set()
+
+        for position in order:
+            row = int(rows[int(position)])
+            window = self._windows[row]
+            parent_id = window.parent_chunk_id
+
+            if parent_id in seen_parent_ids:
+                continue
+
+            seen_parent_ids.add(parent_id)
+
+            results.append(
+                WindowedRetrievalResult(
+                    rank=len(results) + 1,
+                    score=float(scores[int(position)]),
+                    chunk=self._chunks_by_id[parent_id],
+                    matched_window=window,
+                )
+            )
+
+        if len(results) != len(self._chunks_by_paper[paper_id]):
+            raise ValueError("Dense ranking does not cover every parent chunk.")
+
+        return results
+
+    def retrieve(
+        self,
+        paper_id: str,
+        question: str,
+        mode: RetrievalMode = "hybrid",
+    ) -> tuple[RankedChunkLike, ...]:
+        """Return complete within-paper rankings for the selected method."""
+
+        if mode not in ("dense", "bm25", "hybrid"):
+            raise ValueError(f"Unsupported retrieval mode: {mode}")
+
+        question = question.strip()
+
+        if not question:
+            raise ValueError("Question must not be empty.")
+
+        if paper_id not in self._chunks_by_paper:
+            raise ValueError(f"Paper not found in index: {paper_id}")
+
+        if mode == "bm25":
+            return tuple(
+                self._bm25.search(
+                    query=question,
+                    paper_id=paper_id,
+                )
+            )
+
+        dense_results = self._rank_dense(paper_id, question)
+
+        if mode == "dense":
+            return tuple(dense_results)
+
+        bm25_results = self._bm25.search(
+            query=question,
+            paper_id=paper_id,
+        )
+
+        return tuple(
+            self._hybrid.fuse(
+                dense_results=dense_results,
+                bm25_results=bm25_results,
+            )
+        )

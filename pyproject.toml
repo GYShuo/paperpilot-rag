@@ -10,11 +10,14 @@ requires-python = ">=3.11"
 dependencies = [
     "datasets>=5.1.0",
     "numpy>=2.4.6",
+    "openai>=3.60.0",
     "pydantic-settings>=2.16.2",
     "pymupdf>=2.1",
     "python-dotenv>=1.2.4",
+    "ragas>=0.4.4",
     "sentence-transformers>=6.3.0",
     "sentencesplit==0.1.0",
+    "tiktoken>=0.14.0",
     "tqdm>=4.70.1",
 ]
 
@@ -27,6 +30,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "pytest>=9.2.0",
     "ruff>=0.17.4",
 ]
