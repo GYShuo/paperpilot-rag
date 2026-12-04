@@ -57,3 +57,15 @@ uv run --locked python scripts/evaluate_pdf_qa.py --revision "$(git rev-parse HE
 自动检查核对可答性、中文输出、关键字段与原文证据摘录，跨篇事实的语义归属仍需要人工复核。两篇 PDF 的结果用于观察回归，发布质量需要独立题集验证。
 
 报告会按原因汇总问答请求错误。模型限流返回 `429`，服务提供有效等待时间时会附带 `Retry-After`。模型超时返回 `504`。模型无法连接、输出被截断或引用校验失败时，`X-PaperPilot-Error` 会给出不同的错误码供排查。
+
+## 数据目录与恢复
+
+用 `paper-rag --data-dir 路径` 启动时，论文库、索引和导入文件都写入指定目录。已有安装仍可使用原目录，命令行工具也识别 `PAPERPILOT_DATA_DIR`。
+
+```sh
+uv run --locked python scripts/library_snapshot.py backup ./library-backup
+uv run --locked python scripts/library_snapshot.py restore ./library-backup ./restored-library
+uv run --locked paper-rag --data-dir ./restored-library
+```
+
+备份包含论文库、原文、可用索引以及导入任务，恢复会核对文件哈希并写入新目录。备份时正在处理的导入任务会在恢复后重新排队。备份包含论文全文，应保存在合适的私有位置。

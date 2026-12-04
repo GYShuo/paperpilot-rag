@@ -15,6 +15,7 @@ from paper_rag.api.uploads import store_pdf
 from paper_rag.data.import_jobs import ImportJob, ImportJobs, ImportKind, ImportStatus
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
 from paper_rag.data.pdf_parser import PaperPDFError
+from paper_rag.data.storage import storage_paths
 from paper_rag.generation.answer_parser import AnswerValidationError
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
@@ -146,12 +147,16 @@ def paper_response(record: PaperRecord) -> PaperResponse:
 
 
 def create_app(
-    db_path: Path = Path("storage/metadata/paper_library.sqlite3"),
-    index_root: Path = Path("data/indexes/library"),
-    upload_root: Path = Path("storage/metadata/uploaded_pdfs"),
+    db_path: Path | None = None,
+    index_root: Path | None = None,
+    upload_root: Path | None = None,
     *,
     process_imports: bool = True,
 ) -> FastAPI:
+    paths = storage_paths()
+    db_path = paths.database if db_path is None else db_path
+    index_root = paths.indexes if index_root is None else index_root
+    upload_root = paths.uploads if upload_root is None else upload_root
     library = PaperLibrary(db_path)
     jobs = ImportJobs(db_path)
     staging_lock = Lock()

@@ -3,12 +3,13 @@ import sqlite3
 from pathlib import Path
 
 from paper_rag.data.paper_library import PaperLibrary
+from paper_rag.data.storage import storage_paths
 from paper_rag.generation.context_packer import ContextBudget, pack_context
 from paper_rag.generation.token_counter import GPTOSSTokenCounter
 from paper_rag.retrieval.embedder import TextEmbedder
 from paper_rag.retrieval.library_retriever import load_library_retriever
 
-DEFAULT_DATABASE_PATH = Path("storage/metadata/paper_library.sqlite3")
+DEFAULT_DATABASE_PATH = storage_paths().database
 
 
 def main() -> None:

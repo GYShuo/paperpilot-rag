@@ -3,10 +3,11 @@ import sqlite3
 from pathlib import Path
 
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
+from paper_rag.data.storage import storage_paths
 from paper_rag.schemas import PaperDocument
 
-DEFAULT_DATABASE_PATH = Path("storage/metadata/paper_library.sqlite3")
-DEFAULT_INDEX_ROOT = Path("data/indexes/library")
+DEFAULT_DATABASE_PATH = storage_paths().database
+DEFAULT_INDEX_ROOT = storage_paths().indexes
 
 
 def print_paper(paper: PaperRecord) -> None:

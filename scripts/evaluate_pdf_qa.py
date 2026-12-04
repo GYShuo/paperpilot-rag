@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from paper_rag.api.main import create_app
 from paper_rag.data.paper_library import PaperLibrary
+from paper_rag.data.storage import storage_paths
 from paper_rag.evaluation.pdf_qa_evaluator import (
     Suite,
     run_case,
@@ -22,7 +23,7 @@ from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_PATH = ROOT / "data/benchmarks/pdf_qa_zh_v1.json"
 DEFAULT_REPORT = ROOT / "storage/metadata/pdf_qa_zh_v1.report.json"
-LIBRARY_DB = ROOT / "storage/metadata/paper_library.sqlite3"
+LIBRARY_DB = ROOT / storage_paths().database
 
 
 def index_fingerprints(needed: set[str]) -> dict[str, dict[str, str]]:

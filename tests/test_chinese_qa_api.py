@@ -16,6 +16,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError
 from paper_rag.api import main as api
 from paper_rag.api.main import QA_ERROR_HEADER, create_app
 from paper_rag.api.web import app as workspace_app
+from paper_rag.data.library_snapshot import backup_library, restore_library
 from paper_rag.data.paper_library import PaperLibrary
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
@@ -420,3 +421,28 @@ def test_failed_rebuild_keeps_the_published_index_until_success(
     [updated] = library.list_papers()
     assert updated.index_dir != original.index_dir
     assert client.get(f"/papers/{paper_id}/pdf").content == pdf
+
+
+def test_restored_library_serves_archived_paper_from_new_data_directory(
+    workspace, tmp_path, monkeypatch
+):
+    client, _, _ = workspace
+    paper_id, pdf = upload_pdf(client, "Archived paper", FIRST_EVIDENCE)
+    client.post(f"/papers/{paper_id}/archive")
+    backup = tmp_path / "backup"
+    restored = tmp_path / "restored"
+    assert backup_library(tmp_path / "library.db", backup) == {
+        "papers": 1,
+        "indexes": 1,
+        "jobs": 0,
+    }
+    renamed_backup = backup.rename(tmp_path / "moved-backup")
+    assert restore_library(renamed_backup, restored)["indexes"] == 1
+
+    monkeypatch.setenv("PAPERPILOT_DATA_DIR", str(restored))
+    with TestClient(create_app(process_imports=False)) as recovered:
+        assert recovered.get("/papers").json() == []
+        archived = recovered.get("/papers?include_archived=true").json()
+        assert archived[0]["status"] == "archived"
+        assert recovered.get(f"/papers/{paper_id}/pdf").content == pdf
+        assert recovered.post(f"/papers/{paper_id}/restore").json()["status"] == "ready"

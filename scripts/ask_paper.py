@@ -3,6 +3,7 @@ import sqlite3
 from pathlib import Path
 
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
+from paper_rag.data.storage import storage_paths
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.llm_client import LLMClient
 from paper_rag.generation.token_counter import GPTOSSTokenCounter
@@ -11,7 +12,7 @@ from paper_rag.retrieval.embedder import DEFAULT_MODEL_NAME, TextEmbedder
 from paper_rag.retrieval.paper_retriever import PaperRetriever
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 
-DEFAULT_DATABASE_PATH = Path("storage/metadata/paper_library.sqlite3")
+DEFAULT_DATABASE_PATH = storage_paths().database
 
 
 def select_registered_paper(database_path: Path, paper_id: str | None) -> PaperRecord:
