@@ -52,6 +52,8 @@ class LLMGenerationError(RuntimeError):
                 return cls(message, code="model_timeout")
             if status >= 500:
                 return cls(message, code="model_unavailable")
+            if status == 400 and exc.code == "json_validate_failed":
+                return cls(message, code="model_invalid_response")
             return cls(message, code="model_request_rejected")
         return cls(message)
 

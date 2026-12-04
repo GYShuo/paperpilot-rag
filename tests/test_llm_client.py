@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from openai import APIConnectionError
+from openai import APIConnectionError, BadRequestError
 from pydantic import ValidationError
 
 from paper_rag.generation.config import LLMConfig
@@ -106,6 +106,19 @@ def test_config_loads_env_file(tmp_path):
 
     assert config.model == "test-model"
     assert config.temperature == pytest.approx(0.2)
+
+
+def test_blank_environment_disables_reasoning_effort(config, monkeypatch):
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "  ")
+
+    loaded = LLMConfig(
+        _env_file=None,
+        api_key=config.api_key,
+        base_url=config.base_url,
+        model=config.model,
+    )
+
+    assert loaded.reasoning_effort is None
 
 
 @pytest.mark.parametrize(
@@ -328,6 +341,25 @@ def test_handles_api_error(config, mock_client, messages):
         match="APIConnectionError",
     ):
         client.generate_json(messages)
+
+
+def test_provider_json_validation_error_means_invalid_model_output(
+    config, mock_client, messages
+):
+    response = httpx.Response(
+        400,
+        request=httpx.Request("POST", "https://api.example.com/v1/chat/completions"),
+    )
+    mock_client.chat.completions.create.side_effect = BadRequestError(
+        "JSON generation failed.",
+        response=response,
+        body={"code": "json_validate_failed"},
+    )
+
+    with pytest.raises(LLMGenerationError) as error:
+        LLMClient(config, client=mock_client).generate_json(messages)
+
+    assert error.value.code == "model_invalid_response"
 
 
 def test_close_client(config, mock_client):

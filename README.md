@@ -27,6 +27,13 @@ uv run --locked paper-rag
 LLM_MODEL=openai/gpt-oss-20b uv run --locked paper-rag --port 8001
 ```
 
+也可以试用 Groq 的 `qwen/qwen3.8-27b`。将 `LLM_REASONING_EFFORT` 设为空，服务会沿用该模型的默认推理设置。[Qwen 3.8 27B 模型文档](https://console.groq.com/docs/model/qwen/qwen3.8-27b)
+
+```sh
+LLM_MODEL=qwen/qwen3.8-27b LLM_REASONING_EFFORT= LLM_TEMPERATURE=0 \
+  uv run --locked paper-rag --port 8001
+```
+
 Apple 芯片 Mac 可以用 MLX LM 在本机运行 Qwen3 4B Instruct。在一个终端启动模型服务，首次需要下载约 2.3 GB 的模型权重。[MLX LM 服务文档](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/SERVER.md) · [Qwen3 4B Instruct 模型](https://huggingface.co/mlx-community/Qwen3-4B-Instruct-2507-4bit)
 
 ```sh

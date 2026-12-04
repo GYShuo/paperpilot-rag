@@ -28,6 +28,13 @@ class LLMConfig(BaseSettings):
     timeout: float = Field(default=30.0, gt=0)
     max_retries: int = Field(default=1, ge=0, le=3)
 
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def omit_blank_reasoning_effort(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("api_key")
     @classmethod
     def validate_api_key(cls, value: SecretStr) -> SecretStr:
