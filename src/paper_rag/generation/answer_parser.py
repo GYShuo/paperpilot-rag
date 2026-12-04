@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from paper_rag.generation.context_packer import EvidenceBlock, PackedContext
 
@@ -47,6 +47,38 @@ class AnswerPayload(BaseModel):
         return self
 
 
+class ExcerptPayload(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+    evidence_id: str = Field(min_length=1)
+    quote: str = Field(min_length=1)
+
+
+class ClaimPayload(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+    text: str = Field(min_length=1)
+    citations: list[ExcerptPayload] = Field(min_length=1)
+
+
+class ClaimsPayload(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    claims: list[ClaimPayload]
+
+
+@dataclass(frozen=True)
+class CitedExcerpt:
+    evidence: EvidenceBlock
+    quote: str
+
+
+@dataclass(frozen=True)
+class CitedClaim:
+    text: str
+    citations: tuple[CitedExcerpt, ...]
+
+
 @dataclass(frozen=True)
 class ValidatedAnswer:
     """A validated response with resolved evidence references."""
@@ -54,6 +86,8 @@ class ValidatedAnswer:
     answer: str
     answerable: bool
     citations: tuple[EvidenceBlock, ...]
+    claims: tuple[CitedClaim, ...] = ()
+    missing_paper_ids: tuple[str, ...] = ()
 
     @property
     def citation_ids(self) -> tuple[str, ...]:
@@ -83,4 +117,46 @@ def parse_answer(
         answer=payload.answer,
         answerable=payload.answerable,
         citations=tuple(resolved),
+    )
+
+
+def parse_claims(
+    data: dict[str, object], packed_context: PackedContext
+) -> ValidatedAnswer:
+    """Build the public answer from claims with verified source excerpts."""
+    try:
+        payload = ClaimsPayload.model_validate(data)
+    except ValidationError as exc:
+        raise AnswerValidationError(f"Invalid claims payload: {exc}") from None
+
+    evidence = packed_context.citation_map
+    claims = []
+    used = {}
+    for claim in payload.claims:
+        if claim.text.casefold() == "unanswerable":
+            raise AnswerValidationError("An abstention cannot be a claim.")
+        claim_ids: set[str] = set()
+        excerpts = []
+        for citation in claim.citations:
+            evidence_id = citation.evidence_id
+            block = evidence.get(evidence_id)
+            if block is None:
+                raise AnswerValidationError(f"Unknown evidence ID: {evidence_id!r}")
+            if evidence_id in claim_ids:
+                raise AnswerValidationError("A claim repeated an evidence ID.")
+            quote = " ".join(citation.quote.split())
+            if quote not in " ".join(block.chunk.text.split()):
+                raise AnswerValidationError(
+                    "A quote does not appear in its cited evidence."
+                )
+            claim_ids.add(evidence_id)
+            used[evidence_id] = block
+            excerpts.append(CitedExcerpt(block, quote))
+        claims.append(CitedClaim(claim.text, tuple(excerpts)))
+
+    return ValidatedAnswer(
+        answer="\n".join(claim.text for claim in claims) or "unanswerable",
+        answerable=bool(claims),
+        citations=tuple(used.values()),
+        claims=tuple(claims),
     )

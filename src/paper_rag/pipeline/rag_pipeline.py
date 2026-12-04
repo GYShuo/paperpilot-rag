@@ -2,7 +2,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from time import perf_counter
 
-from paper_rag.generation.answer_parser import ValidatedAnswer, parse_answer
+from paper_rag.generation.answer_parser import (
+    ValidatedAnswer,
+    parse_answer,
+    parse_claims,
+)
 from paper_rag.generation.context_packer import ContextBudget, prioritize_lexical_match
 from paper_rag.generation.llm_client import GenerationResult, LLMClient
 from paper_rag.generation.prompt_builder import PreparedPrompt, prepare_prompt
@@ -79,6 +83,8 @@ class RAGPipeline:
         paper_id: str,
         question: str,
         mode: RetrievalMode = "hybrid",
+        *,
+        cited_claims: bool = False,
     ) -> RAGResult:
         """Answer a question using retrieved evidence from one paper."""
 
@@ -109,6 +115,7 @@ class RAGPipeline:
             ranked_results=ranked_results,
             count_tokens=self.count_tokens,
             budget=self.budget,
+            cited_claims=cited_claims,
         )
 
         preparation_seconds = perf_counter() - preparation_start
@@ -117,7 +124,8 @@ class RAGPipeline:
             prepared.messages,
         )
 
-        answer = parse_answer(
+        parse = parse_claims if cited_claims else parse_answer
+        answer = parse(
             generation.data,
             prepared.packed_context,
         )

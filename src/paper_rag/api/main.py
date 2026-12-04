@@ -95,10 +95,27 @@ class CitationResponse(BaseModel):
     text: str
 
 
+class ClaimCitationResponse(BaseModel):
+    evidence_id: str
+    quote: str
+
+
+class ClaimResponse(BaseModel):
+    text: str
+    citations: list[ClaimCitationResponse]
+
+
+class MissingPaperResponse(BaseModel):
+    paper_id: str
+    title: str
+
+
 class AskResponse(BaseModel):
     answerable: bool
     answer: str
     citations: list[CitationResponse]
+    claims: list[ClaimResponse] | None = None
+    missing_papers: list[MissingPaperResponse] = Field(default_factory=list)
 
 
 def paper_response(record: PaperRecord) -> PaperResponse:
@@ -264,7 +281,11 @@ def create_app(
                         llm_client=client,
                         count_tokens=counter.count,
                         budget=budget,
-                    ).answer(paper_id=paper_ids[0], question=payload.question)
+                    ).answer(
+                        paper_id=paper_ids[0],
+                        question=payload.question,
+                        cited_claims=True,
+                    )
                     answer = result.answer
                 else:
                     answer = compare_papers(
@@ -275,6 +296,7 @@ def create_app(
                         count_tokens=counter.count,
                         budget=budget,
                         top_k=max(12, len(paper_ids)),
+                        cited_claims=True,
                     )
             except LLMGenerationError as exc:
                 raise model_error_response(exc) from exc
@@ -310,6 +332,22 @@ def create_app(
             answerable=answer.answerable,
             answer=answer.answer,
             citations=citations,
+            claims=[
+                ClaimResponse(
+                    text=claim.text,
+                    citations=[
+                        ClaimCitationResponse(
+                            evidence_id=item.evidence.evidence_id, quote=item.quote
+                        )
+                        for item in claim.citations
+                    ],
+                )
+                for claim in answer.claims
+            ],
+            missing_papers=[
+                MissingPaperResponse(paper_id=paper_id, title=titles[paper_id])
+                for paper_id in answer.missing_paper_ids
+            ],
         )
 
     return app

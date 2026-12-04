@@ -1,6 +1,10 @@
 import pytest
 
-from paper_rag.generation.answer_parser import AnswerValidationError, parse_answer
+from paper_rag.generation.answer_parser import (
+    AnswerValidationError,
+    parse_answer,
+    parse_claims,
+)
 from paper_rag.generation.context_packer import ContextBudget, pack_context
 from paper_rag.retrieval.bm25_retriever import BM25RetrievalResult
 from paper_rag.schemas import ChunkSpan, SentenceTokenChunk
@@ -158,4 +162,41 @@ def test_cannot_cite_empty_context():
                 "citations": ["E1"],
             },
             context,
+        )
+
+
+def test_claims_generate_an_answer_and_include_verified_quotes(packed_context):
+    result = parse_claims(
+        {
+            "claims": [
+                {
+                    "text": "首个优化器是 Adam。",
+                    "citations": [{"evidence_id": "E1", "quote": "Adam"}],
+                },
+                {
+                    "text": "第二个优化器是 SGD。",
+                    "citations": [{"evidence_id": "E2", "quote": "SGD"}],
+                },
+            ]
+        },
+        packed_context,
+    )
+    assert result.answer == "首个优化器是 Adam。\n第二个优化器是 SGD。"
+    assert result.citation_ids == ("E1", "E2")
+    assert [claim.citations[0].quote for claim in result.claims] == ["Adam", "SGD"]
+
+
+@pytest.mark.parametrize(
+    ("citations", "message"),
+    [
+        ([], "Invalid claims payload"),
+        ([{"evidence_id": "E1", "quote": "SGD"}], "quote does not appear"),
+        ([{"evidence_id": "E3", "quote": "Adam"}], "Unknown evidence ID"),
+        ([{"evidence_id": "E1", "quote": "Adam"}] * 2, "repeated an evidence ID"),
+    ],
+)
+def test_claims_reject_invalid_references(packed_context, citations, message):
+    with pytest.raises(AnswerValidationError, match=message):
+        parse_claims(
+            {"claims": [{"text": "Adam", "citations": citations}]}, packed_context
         )

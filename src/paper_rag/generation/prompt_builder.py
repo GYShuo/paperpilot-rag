@@ -22,25 +22,44 @@ _SYSTEM_PROMPT = (
     "Cite only evidence IDs from the supplied blocks that support the answer. "
     "Use bare IDs such as E1 in the citations array, and do not repeat IDs.\n"
     "If evidence is missing or insufficient, do not guess.\n"
+)
+_ANSWER_FORMAT = (
     "Return only a JSON object with exactly three fields:\n"
     '- "answer": a string.\n'
     '- "answerable": a boolean.\n'
     '- "citations": a list of evidence ID strings.\n'
     "For supported answers, set answerable to true and include at least one "
     "supporting citation.\n"
-    'Otherwise return {{"answer": "unanswerable", "answerable": false, '
-    '"citations": []}}.'
+    'Otherwise return {"answer": "unanswerable", "answerable": false, '
+    '"citations": []}.'
 )
-SYSTEM_PROMPT = _SYSTEM_PROMPT.format(language="English")
 
-CHINESE_SYSTEM_PROMPT = _SYSTEM_PROMPT.format(language="Simplified Chinese") + (
+_CHINESE_STYLE = (
     "\nWrite each supported answer as a sentence in Simplified Chinese, even if the "
     "requested fact is only a name, acronym, or number. Preserve original technical "
     "names, abbreviations, numbers, and units. "
     "For yes/no questions, give the equivalent in Chinese. "
-    "When quoting verbatim, keep the original wording inside the quotation. "
+    "When quoting verbatim, keep the original wording inside the quotation."
+)
+
+SYSTEM_PROMPT = _SYSTEM_PROMPT.format(language="English") + _ANSWER_FORMAT
+CHINESE_SYSTEM_PROMPT = (
+    _SYSTEM_PROMPT.format(language="Simplified Chinese")
+    + _ANSWER_FORMAT
+    + _CHINESE_STYLE
+    + " "
     "Cite claims inline in the answer text with bracketed markers such as [E1]. "
     'Keep the exact "unanswerable" value for unsupported questions.'
+)
+
+CLAIM_FORMAT = (
+    'Return only a JSON object {"claims": [{"text": "...", "citations": '
+    '[{"evidence_id": "E1", "quote": "..."}]}]}. '
+    "Write the answer as concise, self-contained claims in the requested language. "
+    "Do not put evidence IDs in the claim text. Every claim needs a citation. "
+    "Copy a short continuous quote verbatim from each cited block in the original language, "
+    "including the requested quantities, units, or terms. "
+    'If you cannot support an answer, return {"claims": []}.'
 )
 
 
@@ -86,6 +105,7 @@ def prepare_prompt(
     message_overhead_tokens: int = 128,
     *,
     paper_titles: Mapping[str, str] | None = None,
+    cited_claims: bool = False,
 ) -> PreparedPrompt:
     """Prepare evidence and messages under a local request token estimate."""
 
@@ -97,7 +117,14 @@ def prepare_prompt(
     if type(message_overhead_tokens) is not int or message_overhead_tokens < 0:
         raise ValueError("Message overhead must be a nonnegative integer.")
 
-    system_prompt = CHINESE_SYSTEM_PROMPT if contains_han(question) else SYSTEM_PROMPT
+    chinese = contains_han(question)
+    if cited_claims:
+        language = "Simplified Chinese" if chinese else "English"
+        system_prompt = _SYSTEM_PROMPT.format(language=language) + CLAIM_FORMAT
+        if chinese:
+            system_prompt += _CHINESE_STYLE
+    else:
+        system_prompt = CHINESE_SYSTEM_PROMPT if chinese else SYSTEM_PROMPT
     if paper_titles is not None:
         system_prompt += COMPARISON_INSTRUCTIONS
 

@@ -107,7 +107,12 @@
   }
   .message.user { justify-self: end; max-width: 90%; background: var(--soft); }
   .message h3 { margin: 0 0 6px; color: var(--muted); font-size: 12px; }
-  .message p { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .message-body, .message p { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .answer-claim + .answer-claim { margin-top: 12px; }
+  .claim-quote {
+    margin: 5px 0 0; padding: 4px 10px; border-left: 2px solid var(--line);
+    color: var(--muted); font-size: 13px;
+  }
   .source-list { display: grid; gap: 7px; margin-top: 12px; }
   .source { padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; }
   .source summary { cursor: pointer; font-size: 13px; overflow-wrap: anywhere; }
@@ -340,7 +345,7 @@
   function message(speaker, text, className) {
     get("welcome").hidden = true;
     const item = element("article", "", `message ${className}`);
-    const body = element("p", text);
+    const body = element("div", text, "message-body");
     item.append(element("h3", speaker), body);
     get("messages").append(item);
     scrollTo(item);
@@ -377,25 +382,43 @@
 
   function showAnswer(item, body, result) {
     const references = showCitations(item, result.citations || []);
-    const answer = result.answerable === false
-      ? "已选论文中的证据不足，无法回答这个问题。"
-      : result.answer || "服务未返回答案。";
     body.replaceChildren();
-    for (const part of answer.split(/(\[E\d+\])/g)) {
-      const details = references.get(part.slice(1, -1));
-      if (!details || !part.startsWith("[")) {
-        body.append(part);
-        continue;
+    if (result.answerable && result.claims?.length) {
+      for (const claim of result.claims) {
+        const section = element("div", "", "answer-claim");
+        section.append(element("p", claim.text));
+        for (const { evidence_id, quote } of claim.citations) {
+          const excerpt = element("blockquote", "", "claim-quote");
+          excerpt.append(referenceButton(evidence_id, references.get(evidence_id)), " ", quote);
+          section.append(excerpt);
+        }
+        body.append(section);
       }
-      const reference = element("button", part, "reference");
-      reference.type = "button";
-      reference.setAttribute("aria-label", `查看证据 ${part}`);
-      reference.addEventListener("click", () => {
-        details.open = true;
-        details.querySelector("summary").focus();
-      });
-      body.append(reference);
+      return;
     }
+    const missing = result.missing_papers?.map((paper) => paper.title).join("、");
+    const answer = result.answerable === false
+      ? (missing ? `以下论文缺少可用于对比的证据：${missing}。` : "已选论文中的证据不足，无法回答这个问题。")
+      : result.answer || "服务未返回答案。";
+    for (const part of answer.split(/(\[E\d+\])/g)) {
+      const id = part.slice(1, -1);
+      const details = references.get(id);
+      body.append(part.startsWith("[") && details ? referenceButton(id, details) : part);
+    }
+  }
+
+  function referenceButton(id, details) {
+    const label = `[${id}]`;
+    if (!details) return label;
+    const reference = element("button", label, "reference");
+    reference.type = "button";
+    const summary = details.querySelector("summary");
+    reference.setAttribute("aria-label", `查看证据 ${summary.textContent}`);
+    reference.addEventListener("click", () => {
+      details.open = true;
+      summary.focus();
+    });
+    return reference;
   }
 
   function showLibrary(open) {

@@ -13,6 +13,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError
 from paper_rag.api.main import QA_ERROR_HEADER, create_app
 from paper_rag.api.web import app as workspace_app
 from paper_rag.generation.config import LLMConfig
+from paper_rag.generation.context_packer import ContextBudget
 
 ENGLISH_QUERY = "How many participants were in each study?"
 CHINESE_QUESTION = "每篇研究各有多少名參與者？"
@@ -96,29 +97,29 @@ def model_response(**payload):
 
 
 @pytest.mark.parametrize(
-    ("question", "answer", "evidence", "citations"),
+    ("question", "claims", "evidence"),
     [
-        (CHINESE_QUESTION, "共有 28 名参与者。[E1]", [FIRST_EVIDENCE], ["E1"]),
+        (CHINESE_QUESTION, ["共有 28 名参与者。"], [FIRST_EVIDENCE]),
         (
             CHINESE_QUESTION,
-            "第一篇有 28 人，[E1] 第二篇有 16 人。[E2]",
+            ["第一篇有 28 人。", "第二篇有 16 人。"],
             [FIRST_EVIDENCE, SECOND_EVIDENCE],
-            ["E1", "E2"],
         ),
-        ("研究的 SHA-256 校验和是什么？", "unanswerable", [FIRST_EVIDENCE], []),
-        (ENGLISH_QUERY, "28 participants.", [FIRST_EVIDENCE], ["E1"]),
+        ("研究的 SHA-256 校验和是什么？", [], [FIRST_EVIDENCE]),
+        (ENGLISH_QUERY, ["28 participants."], [FIRST_EVIDENCE]),
     ],
 )
-def test_question_language_and_pdf_citations(
-    workspace, question, answer, evidence, citations
-):
+def test_question_language_and_pdf_citations(workspace, question, claims, evidence):
     client, encode_query, complete = workspace
     pdfs = dict(
         upload_pdf(client, f"Paper {i}", text) for i, text in enumerate(evidence)
     )
-    answer_data = model_response(
-        answer=answer, answerable=bool(citations), citations=citations
-    )
+    model_claims = [
+        {"text": text, "citations": [{"evidence_id": f"E{i}", "quote": quote}]}
+        for i, (text, quote) in enumerate(zip(claims, evidence, strict=bool(claims)), 1)
+    ]
+    citations = [claim["citations"][0]["evidence_id"] for claim in model_claims]
+    answer_data = model_response(claims=model_claims)
     chinese = question != ENGLISH_QUERY
     query = "What is the SHA-256 checksum?" if not citations else ENGLISH_QUERY
     complete.side_effect = (
@@ -129,7 +130,8 @@ def test_question_language_and_pdf_citations(
 
     assert response.status_code == 200, response.text
     result = response.json()
-    assert result["answer"] == answer
+    assert result["answer"] == ("\n".join(claims) or "unanswerable")
+    assert result["claims"] == model_claims
     assert result["answerable"] is bool(citations)
     encode_query.assert_called_once_with(query)
     assert complete.call_count == (2 if chinese else 1)
@@ -164,9 +166,16 @@ def test_comparison_ranks_matching_evidence_from_each_paper_first(workspace):
     complete.side_effect = [
         model_response(query=ENGLISH_QUERY),
         model_response(
-            answer="第一篇 28 人，[E1] 第二篇 16 人。[E2]",
-            answerable=True,
-            citations=["E1", "E2"],
+            claims=[
+                {
+                    "text": "第一篇 28 人",
+                    "citations": [{"evidence_id": "E1", "quote": "28 participants"}],
+                },
+                {
+                    "text": "第二篇 16 人",
+                    "citations": [{"evidence_id": "E2", "quote": "16 participants"}],
+                },
+            ]
         ),
     ]
 
@@ -182,6 +191,33 @@ def test_comparison_ranks_matching_evidence_from_each_paper_first(workspace):
         (second, SECOND_EVIDENCE),
     ]
     encode_query.assert_called_once_with(ENGLISH_QUERY)
+
+
+def test_comparison_identifies_the_paper_missing_from_context(workspace, monkeypatch):
+    client, _, complete = workspace
+    first, _ = upload_pdf(client, "Paper 1", FIRST_EVIDENCE)
+    second, _ = upload_pdf(client, "Paper 2", SECOND_EVIDENCE)
+    monkeypatch.setattr(
+        ContextBudget,
+        "for_comparison",
+        classmethod(
+            lambda cls, max_completion_tokens: cls(
+                target_context_tokens=15, max_completion_tokens=max_completion_tokens
+            )
+        ),
+    )
+    complete.return_value = model_response(query=ENGLISH_QUERY)
+
+    response = client.post(
+        "/ask", json={"question": CHINESE_QUESTION, "paper_ids": [first, second]}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["missing_papers"] == [
+        {"paper_id": second, "title": "Paper 2"}
+    ]
+    assert response.json()["claims"] == response.json()["citations"] == []
+    complete.assert_called_once()
 
 
 @pytest.mark.parametrize(

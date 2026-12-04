@@ -8,6 +8,7 @@ from paper_rag.generation.answer_parser import (
     AnswerValidationError,
     ValidatedAnswer,
     parse_answer,
+    parse_claims,
 )
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import LLMClient
@@ -25,6 +26,8 @@ def compare_papers(
     count_tokens: Callable[[str], int],
     budget: ContextBudget,
     top_k: int = 12,
+    *,
+    cited_claims: bool = False,
 ) -> ValidatedAnswer:
     """Compare selected papers using a validated set of evidence citations."""
     question = question.strip()
@@ -65,14 +68,25 @@ def compare_papers(
         count_tokens=count_tokens,
         budget=budget,
         paper_titles=paper_titles,
+        cited_claims=cited_claims,
     )
 
     packed = prepared.packed_context
-    if {block.chunk.paper_id for block in packed.selected} != required_papers:
-        return ValidatedAnswer(answer="unanswerable", answerable=False, citations=())
+    covered_papers = {block.chunk.paper_id for block in packed.selected}
+    missing = tuple(
+        paper_id for paper_id in paper_titles if paper_id not in covered_papers
+    )
+    if missing:
+        return ValidatedAnswer(
+            answer="unanswerable",
+            answerable=False,
+            citations=(),
+            missing_paper_ids=missing,
+        )
 
     generation = llm_client.generate_json(prepared.messages)
-    answer = parse_answer(generation.data, packed)
+    parse = parse_claims if cited_claims else parse_answer
+    answer = parse(generation.data, packed)
 
     if (
         answer.answerable

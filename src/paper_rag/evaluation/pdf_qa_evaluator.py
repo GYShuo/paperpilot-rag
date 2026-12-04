@@ -127,6 +127,21 @@ def check_answer(
         and urlsplit(item.source_url).fragment == f"page={item.page_number}"
         for item in citations
     )
+    if result.claims is not None:
+        chunks = {item.evidence_id: normalized(item.text) for item in citations}
+        checks["claim_excerpts"] = (
+            bool(result.claims)
+            and result.answer == "\n".join(claim.text for claim in result.claims)
+            and all(
+                claim.citations
+                and all(
+                    normalized(item.quote)
+                    and normalized(item.quote) in chunks.get(item.evidence_id, "")
+                    for item in claim.citations
+                )
+                for claim in result.claims
+            )
+        )
     return checks
 
 
