@@ -9,6 +9,7 @@ from paper_rag.api.main import QA_ERROR_HEADER
 from paper_rag.evaluation.pdf_qa_evaluator import (
     Suite,
     run_case,
+    run_pending_cases,
     summarize,
     validate_references,
 )
@@ -121,3 +122,26 @@ def test_in_process_server_error_is_recorded(suite):
     assert result["http_status"] == 502
     assert result["error_code"] == "http_502"
     assert "checks" not in result
+
+
+def test_pending_cases_skip_completed_and_stop_at_rate_limit(suite):
+    completed, limited, later = suite.cases[:3]
+    requests = []
+
+    def rate_limit(request):
+        requests.append(request)
+        return httpx.Response(429, headers={"Retry-After": "45"})
+
+    with httpx.Client(
+        base_url="http://testserver", transport=httpx.MockTransport(rate_limit)
+    ) as client:
+        updates = list(
+            run_pending_cases(
+                client, [completed, limited, later], suite.papers, {completed.id}, 0
+            )
+        )
+    assert len(requests) == len(updates) == 1
+    result, pause_until = updates[0]
+    assert result["id"] == limited.id
+    assert result["error_code"] == "http_429"
+    assert pause_until is not None

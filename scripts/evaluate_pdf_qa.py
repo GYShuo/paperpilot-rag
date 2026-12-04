@@ -1,9 +1,11 @@
 import argparse
 import json
 import math
+from datetime import UTC, datetime
 from hashlib import file_digest, sha256
 from pathlib import Path
-from time import sleep
+from subprocess import CalledProcessError, run
+from tempfile import NamedTemporaryFile
 
 import httpx
 from fastapi.testclient import TestClient
@@ -12,8 +14,9 @@ from paper_rag.api.main import create_app
 from paper_rag.data.paper_library import PaperLibrary
 from paper_rag.data.storage import storage_paths
 from paper_rag.evaluation.pdf_qa_evaluator import (
+    Case,
     Suite,
-    run_case,
+    run_pending_cases,
     summarize,
     validate_references,
 )
@@ -46,6 +49,41 @@ def index_fingerprints(needed: set[str]) -> dict[str, dict[str, str]]:
     return fingerprints
 
 
+def write_checkpoint(
+    path: Path,
+    metadata: dict,
+    cases: list[Case],
+    records: dict[str, dict],
+    resume_after: datetime | None,
+) -> None:
+    results = [records[case.id] for case in cases if case.id in records]
+    report = {
+        **metadata,
+        "summary": summarize(results),
+        "by_category": {
+            category: summarize(
+                [item for item in results if item["category"] == category]
+            )
+            for category in sorted({case.category for case in cases})
+        },
+        "results": results,
+        "pending_case_ids": [case.id for case in cases if case.id not in records],
+        "resume_after": resume_after.isoformat() if resume_after else None,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    ) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(report, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+            output.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Evaluate Chinese QA on the bundled PDFs."
@@ -59,6 +97,9 @@ def main() -> int:
     )
     parser.add_argument("--revision", help="Record the revision of the API under test.")
     parser.add_argument("--delay-seconds", type=float, default=0.0)
+    parser.add_argument(
+        "--resume", action="store_true", help="Continue a matching report."
+    )
     args = parser.parse_args()
     if not math.isfinite(args.delay_seconds) or args.delay_seconds < 0:
         parser.error("--delay-seconds must be finite and nonnegative")
@@ -75,14 +116,21 @@ def main() -> int:
 
     config = None
     if args.base_url:
+        if args.resume and not args.revision:
+            parser.error("--resume with --base-url requires --revision")
         client = httpx.Client(base_url=args.base_url, timeout=120)
+        target = sha256(args.base_url.encode()).hexdigest()
     else:
-        config = LLMConfig().model_dump(
+        local_config = LLMConfig()
+        target = sha256(str(local_config.base_url).encode()).hexdigest()
+        config = local_config.model_dump(
             include={
                 "model",
                 "temperature",
                 "max_completion_tokens",
                 "reasoning_effort",
+                "timeout",
+                "max_retries",
             }
         )
         client = TestClient(
@@ -90,7 +138,23 @@ def main() -> int:
             raise_server_exceptions=False,
         )
 
-    results = []
+    revision = args.revision
+    if revision is None and not args.base_url:
+        try:
+            revision = run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        except (OSError, CalledProcessError):
+            pass
+    if args.resume and not revision:
+        parser.error("--resume requires a known API revision")
+
+    records: dict[str, dict] = {}
+    resume_after = None
     with client:
         response = client.get("/papers")
         response.raise_for_status()
@@ -104,46 +168,61 @@ def main() -> int:
                 f"Import the selected benchmark PDFs first. Missing: {', '.join(sorted(missing))}\n",
             )
 
-        fingerprints = None if args.base_url else index_fingerprints(needed)
-        for index, case in enumerate(cases):
-            if index and args.delay_seconds:
-                sleep(args.delay_seconds)
-            result = run_case(client, case, suite.papers)
-            results.append(result)
+        metadata = {
+            "suite": SUITE_PATH.name,
+            "suite_sha256": sha256(raw_suite).hexdigest(),
+            "revision": revision,
+            "generation": config,
+            "target_sha256": target,
+            "index_sha256": None if args.base_url else index_fingerprints(needed),
+            "case_ids": [case.id for case in cases],
+        }
+        if args.resume:
+            try:
+                previous = json.loads(args.report.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                parser.error(f"Cannot read checkpoint: {exc}")
+            if any(previous.get(key) != value for key, value in metadata.items()):
+                parser.error("Checkpoint settings changed. Choose a new report path.")
+            if previous.get("resume_after"):
+                resume_after = datetime.fromisoformat(previous["resume_after"])
+                if resume_after > datetime.now(UTC):
+                    print(
+                        f"Rate limit active until {resume_after.astimezone().isoformat()}."
+                    )
+                    return 1
+            records.update({item["id"]: item for item in previous["results"]})
+
+        completed = {
+            case_id
+            for case_id, record in records.items()
+            if record["outcome"] != "request_error"
+        }
+        write_checkpoint(args.report, metadata, cases, records, None)
+        for result, resume_after in run_pending_cases(
+            client, cases, suite.papers, completed, args.delay_seconds
+        ):
+            case_id = result["id"]
+            result["attempts"] = records.get(case_id, {}).get("attempts", 0) + 1
+            records[case_id] = result
+            write_checkpoint(args.report, metadata, cases, records, resume_after)
             failed = ", ".join(
                 name for name, ok in result.get("checks", {}).items() if not ok
             )
             detail = failed or result.get("error", "")
             print(
-                f"{result['outcome']:13} {case.id:30} {result['seconds']:7.2f}s {detail}",
+                f"{result['outcome']:13} {case_id:30} {result['seconds']:7.2f}s {detail}",
                 flush=True,
             )
 
-    summary = summarize(results)
-    report = {
-        "suite": SUITE_PATH.name,
-        "suite_sha256": sha256(raw_suite).hexdigest(),
-        "revision": args.revision,
-        "generation": config,
-        "index_sha256": fingerprints,
-        "summary": summary,
-        "by_category": {
-            category: summarize(
-                [item for item in results if item["category"] == category]
-            )
-            for category in sorted({case.category for case in cases})
-        },
-        "results": results,
-    }
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    summary = summarize(list(records.values()))
+    if resume_after and resume_after > datetime.now(UTC):
+        print(f"Rate limit active until {resume_after.astimezone().isoformat()}.")
     print(
-        f"{summary['pass']}/{summary['total']} passed. Report: {args.report}",
+        f"{summary['pass']}/{len(cases)} passed. Report: {args.report}",
         flush=True,
     )
-    return int(summary["pass"] != summary["total"])
+    return int(summary["pass"] != len(cases))
 
 
 if __name__ == "__main__":

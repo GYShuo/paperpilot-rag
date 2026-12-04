@@ -1,9 +1,12 @@
 import math
 import re
 from collections import Counter
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from statistics import median
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
@@ -164,6 +167,8 @@ def run_case(
             },
         )
         result["http_status"] = response.status_code
+        if timings := response.headers.get("Server-Timing"):
+            result["server_timing"] = timings
         if not response.is_success:
             result["error_code"] = response.headers.get(
                 QA_ERROR_HEADER, f"http_{response.status_code}"
@@ -192,6 +197,37 @@ def run_case(
             response=answer.model_dump(),
         )
     return {**result, "seconds": round(perf_counter() - start, 3)}
+
+
+def retry_deadline(result: dict, now: datetime) -> datetime | None:
+    if result.get("http_status") != 429 or not (value := result.get("retry_after")):
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdecimal() and len(value) <= 10:
+        return now + timedelta(seconds=int(value))
+    try:
+        deadline = parsedate_to_datetime(value)
+    except (ValueError, OverflowError):
+        return None
+    return deadline.astimezone(UTC) if deadline.tzinfo else None
+
+
+def run_pending_cases(
+    client: httpx.Client | TestClient,
+    cases: list[Case],
+    papers: dict[str, Paper],
+    completed: set[str],
+    delay_seconds: float,
+) -> Iterator[tuple[dict, datetime | None]]:
+    pending = (case for case in cases if case.id not in completed)
+    for index, case in enumerate(pending):
+        if index and delay_seconds:
+            sleep(delay_seconds)
+        result = run_case(client, case, papers)
+        pause_until = retry_deadline(result, datetime.now(UTC))
+        yield result, pause_until
+        if pause_until is not None:
+            break
 
 
 def summarize(results: list[dict]) -> dict:

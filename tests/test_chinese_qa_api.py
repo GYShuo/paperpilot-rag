@@ -135,6 +135,10 @@ def test_question_language_and_pdf_citations(workspace, question, claims, eviden
     response = client.post("/ask", json={"question": question, "paper_ids": list(pdfs)})
 
     assert response.status_code == 200, response.text
+    assert re.fullmatch(
+        r"index;dur=\d+\.\d, qa;dur=\d+\.\d, total;dur=\d+\.\d",
+        response.headers["Server-Timing"],
+    )
     result = response.json()
     assert result["answer"] == ("\n".join(claims) or "unanswerable")
     assert result["claims"] == [

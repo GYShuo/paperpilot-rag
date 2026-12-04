@@ -2,6 +2,7 @@ from collections.abc import Callable
 from logging import getLogger
 from sqlite3 import OperationalError
 from threading import Event, Thread
+from time import perf_counter
 from uuid import uuid4
 
 from paper_rag.data.import_jobs import ImportJob, ImportJobs
@@ -45,6 +46,7 @@ def run_job(
 
     heartbeat = Thread(target=renew, name="paper-import-lease", daemon=True)
     heartbeat.start()
+    started = perf_counter()
     error = None
     try:
         import_pdf(job)
@@ -56,4 +58,12 @@ def run_job(
     finally:
         renew_stop.set()
         heartbeat.join()
-    jobs.finish(job.paper_id, token, error=error)
+    if jobs.finish(job.paper_id, token, error=error):
+        logger.info(
+            "Paper %s for %s finished in %.2fs on attempt %d (%s)",
+            job.kind,
+            job.paper_id,
+            perf_counter() - started,
+            job.attempts,
+            "failed" if error is not None else "ready",
+        )

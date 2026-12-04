@@ -6,6 +6,7 @@ from functools import cache
 from hashlib import file_digest
 from pathlib import Path
 from threading import Event, Lock, Thread
+from time import perf_counter
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
@@ -332,7 +333,8 @@ def create_app(
         return UploadResponse(paper=paper_response(record), reused_index=reused)
 
     @app.post("/ask")
-    def ask(payload: AskRequest, request: Request) -> AskResponse:
+    def ask(payload: AskRequest, request: Request, response: Response) -> AskResponse:
+        started = perf_counter()
         paper_ids = list(dict.fromkeys(payload.paper_ids))
         selected = get_papers(paper_ids)
         for record in selected:
@@ -361,6 +363,7 @@ def create_app(
             ) from exc
 
         titles = {record.paper_id: record.title for record in selected}
+        index_start = perf_counter()
         with embedder_init_lock:
             embedder = get_embedder()
         try:
@@ -380,6 +383,8 @@ def create_app(
                 status_code=503, detail="Unable to load the selected index."
             ) from exc
 
+        index_seconds = perf_counter() - index_start
+        qa_start = perf_counter()
         client = LLMClient(config)
         try:
             if len(selected) == 1:
@@ -418,6 +423,7 @@ def create_app(
         finally:
             client.close()
 
+        qa_seconds = perf_counter() - qa_start
         citations = []
         for citation in answer.citations:
             chunk = citation.chunk
@@ -435,6 +441,14 @@ def create_app(
                 )
             )
 
+        timings = {
+            "index": index_seconds,
+            "qa": qa_seconds,
+            "total": perf_counter() - started,
+        }
+        response.headers["Server-Timing"] = ", ".join(
+            f"{name};dur={seconds * 1000:.1f}" for name, seconds in timings.items()
+        )
         return AskResponse(
             answerable=answer.answerable,
             answer=answer.answer,

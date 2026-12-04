@@ -58,6 +58,20 @@ uv run --locked python scripts/evaluate_pdf_qa.py --revision "$(git rev-parse HE
 
 报告会按原因汇总问答请求错误。模型限流返回 `429`，服务提供有效等待时间时会附带 `Retry-After`。模型超时返回 `504`。模型无法连接、输出被截断或引用校验失败时，`X-PaperPilot-Error` 会给出不同的错误码供排查。
 
+评测会在每题结束后保存报告。模型限流并给出等待时间时，评测会保存断点并暂停，到期后使用相同报告路径和参数加 `--resume` 即可继续。续跑保留已完成的质量检查结果，只重试请求失败或尚未尝试的题目。
+
+成功的问答响应会在 `Server-Timing` 中记录索引加载、问答流程和总耗时，评测报告保留这些数据供排查。
+
+## QASPER 检索评测
+
+准备好标准化后的 QASPER Test 文件后，可独立运行检索评测。它使用同一份索引比较 Dense、BM25 和 Hybrid，并核对证据是否实际进入 2048 token 的生成上下文。这个流程不调用生成模型。
+
+```sh
+uv run --locked python scripts/build_windowed_index.py \
+  --input data/processed/test_papers.jsonl --index-dir data/indexes/qasper_test_windowed_v2
+uv run --locked python scripts/evaluate_qasper_retrieval.py --split test
+```
+
 ## 数据目录与恢复
 
 用 `paper-rag --data-dir 路径` 启动时，论文库、索引和导入文件都写入指定目录。已有安装仍可使用原目录，命令行工具也识别 `PAPERPILOT_DATA_DIR`。
