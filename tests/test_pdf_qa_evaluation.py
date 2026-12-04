@@ -2,6 +2,8 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI, Response
+from fastapi.testclient import TestClient
 
 from paper_rag.evaluation.pdf_qa_evaluator import (
     Suite,
@@ -97,3 +99,18 @@ def test_provider_errors_do_not_count_as_incorrect_abstentions(suite):
     assert summary["pass"] == summary["request_error"] == 1
     assert summary["check_failed"] == 0
     assert summary["checks"]["answerability"] == {"passed": 1, "total": 1}
+
+
+def test_in_process_server_error_is_recorded(suite):
+    app = FastAPI()
+
+    @app.post("/ask")
+    def ask():
+        return Response(status_code=502)
+
+    with TestClient(app) as client:
+        result = run_case(client, suite.cases[0], suite.papers)
+
+    assert result["outcome"] == "request_error"
+    assert result["http_status"] == 502
+    assert "checks" not in result

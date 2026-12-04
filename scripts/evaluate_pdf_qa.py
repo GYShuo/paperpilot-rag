@@ -1,7 +1,7 @@
 import argparse
 import json
 import math
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from time import sleep
 
@@ -9,6 +9,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from paper_rag.api.main import create_app
+from paper_rag.data.paper_library import PaperLibrary
 from paper_rag.evaluation.pdf_qa_evaluator import (
     Suite,
     run_case,
@@ -16,10 +17,32 @@ from paper_rag.evaluation.pdf_qa_evaluator import (
     validate_references,
 )
 from paper_rag.generation.config import LLMConfig
+from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_PATH = ROOT / "data/benchmarks/pdf_qa_zh_v1.json"
 DEFAULT_REPORT = ROOT / "storage/metadata/pdf_qa_zh_v1.report.json"
+LIBRARY_DB = ROOT / "storage/metadata/paper_library.sqlite3"
+
+
+def index_fingerprints(needed: set[str]) -> dict[str, dict[str, str]]:
+    fingerprints = {}
+    for record in PaperLibrary(LIBRARY_DB).list_papers():
+        if record.paper_id not in needed:
+            continue
+        store = WindowedIndexStore(record.index_dir)
+        files = (
+            store.manifest_path,
+            store.chunks_path,
+            store.windows_path,
+            store.embeddings_path,
+        )
+        digests = {}
+        for path in files:
+            with path.open("rb") as item:
+                digests[path.name] = file_digest(item, "sha256").hexdigest()
+        fingerprints[record.paper_id] = digests
+    return fingerprints
 
 
 def main() -> int:
@@ -61,7 +84,9 @@ def main() -> int:
                 "reasoning_effort",
             }
         )
-        client = TestClient(create_app(), raise_server_exceptions=False)
+        client = TestClient(
+            create_app(db_path=LIBRARY_DB), raise_server_exceptions=False
+        )
 
     results = []
     with client:
@@ -77,6 +102,7 @@ def main() -> int:
                 f"Import the selected benchmark PDFs first. Missing: {', '.join(sorted(missing))}\n",
             )
 
+        fingerprints = None if args.base_url else index_fingerprints(needed)
         for index, case in enumerate(cases):
             if index and args.delay_seconds:
                 sleep(args.delay_seconds)
@@ -97,6 +123,7 @@ def main() -> int:
         "suite_sha256": sha256(raw_suite).hexdigest(),
         "revision": args.revision,
         "generation": config,
+        "index_sha256": fingerprints,
         "summary": summary,
         "by_category": {
             category: summarize(

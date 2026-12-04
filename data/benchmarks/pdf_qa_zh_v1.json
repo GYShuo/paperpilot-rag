@@ -35,7 +35,7 @@
       "papers": ["nepr"],
       "question": "NEPR 用户研究比较了哪三种重置方法？请给出缩写。",
       "reference_answer": "原地转身 TiP、非欧几里得传送门重置 NEPR、混合方法 Hm。",
-      "answer_patterns": ["\\bTiP\\b", "\\bNEPR\\b", "\\bHm\\b"],
+      "answer_patterns": ["(?<![A-Za-z])TiP(?![A-Za-z])", "(?<![A-Za-z])NEPR(?![A-Za-z])", "(?<![A-Za-z])Hm(?![A-Za-z])"],
       "evidence": [{"paper": "nepr", "page": 5, "quote": "Turn-in-Place (TiP) as the baseline, our proposed portal reset (NEPR), and a Hybrid method (Hm) combining both."}]
     },
     {
@@ -44,7 +44,7 @@
       "papers": ["nepr"],
       "question": "哪一种重置方法获得最多的第一选择？有多少名参与者首选它？",
       "reference_answer": "混合方法 Hm，17 人把它作为首选。",
-      "answer_patterns": ["\\bHm\\b|混合", "17|十七"],
+      "answer_patterns": ["(?<![A-Za-z])Hm(?![A-Za-z])|混合", "17|十七"],
       "evidence": [{"paper": "nepr", "page": 7, "quote": "17 (60.71%) participants preferred Hm"}]
     },
     {

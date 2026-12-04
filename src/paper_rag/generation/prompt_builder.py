@@ -34,7 +34,9 @@ _SYSTEM_PROMPT = (
 SYSTEM_PROMPT = _SYSTEM_PROMPT.format(language="English")
 
 CHINESE_SYSTEM_PROMPT = _SYSTEM_PROMPT.format(language="Simplified Chinese") + (
-    "\nExplain in Chinese and preserve technical names, abbreviations, numbers, and units. "
+    "\nWrite each supported answer as a sentence in Simplified Chinese, even if the "
+    "requested fact is only a name, acronym, or number. Preserve original technical "
+    "names, abbreviations, numbers, and units. "
     "For yes/no questions, give the equivalent in Chinese. "
     "When quoting verbatim, keep the original wording inside the quotation. "
     "Cite claims inline in the answer text with bracketed markers such as [E1]. "

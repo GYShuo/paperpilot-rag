@@ -7,6 +7,8 @@ from typing import Literal
 from urllib.parse import unquote, urlsplit
 
 import httpx
+from fastapi.testclient import TestClient
+from httpx2 import HTTPError as TestClientHTTPError
 from pydantic import BaseModel, Field
 
 from paper_rag.api.main import AskResponse
@@ -73,7 +75,10 @@ def validate_references(suite: Suite, pdf_dir: Path) -> None:
         if not case.answer_patterns or {item.paper for item in case.evidence} != papers:
             raise ValueError(f"{case.id}: incomplete answer or evidence expectations")
         for pattern in case.answer_patterns:
-            re.compile(pattern)
+            if not re.search(pattern, case.reference_answer, re.IGNORECASE | re.DOTALL):
+                raise ValueError(
+                    f"{case.id}: a key-fact pattern misses its own reference answer"
+                )
         for item in case.evidence:
             if normalized(item.quote) not in pages[item.paper].get(item.page, ""):
                 raise ValueError(
@@ -124,7 +129,9 @@ def check_answer(
     return checks
 
 
-def run_case(client: httpx.Client, case: Case, papers: dict[str, Paper]) -> dict:
+def run_case(
+    client: httpx.Client | TestClient, case: Case, papers: dict[str, Paper]
+) -> dict:
     result = {
         "id": case.id,
         "category": case.category,
@@ -143,7 +150,7 @@ def run_case(client: httpx.Client, case: Case, papers: dict[str, Paper]) -> dict
         result["http_status"] = response.status_code
         response.raise_for_status()
         answer = AskResponse.model_validate(response.json())
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, TestClientHTTPError, ValueError) as exc:
         result.update(outcome="request_error", error=str(exc).splitlines()[0])
     else:
         checks = check_answer(case, papers, answer)
