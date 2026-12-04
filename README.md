@@ -72,6 +72,8 @@ uv run --locked python scripts/build_windowed_index.py \
 uv run --locked python scripts/evaluate_qasper_retrieval.py --split test
 ```
 
+这次在独立的 Test 集上评估了 1,309 道带可定位正文证据的问题。Hybrid 的 Hit@10 为 95.5%，装入上下文后至少命中一处证据的比例为 88.9%。报告写入 `storage/metadata/qasper_test_retrieval_v2.report.json`，这些指标衡量检索与上下文装填。
+
 ## 数据目录与恢复
 
 用 `paper-rag --data-dir 路径` 启动时，论文库、索引和导入文件都写入指定目录。已有安装仍可使用原目录，命令行工具也识别 `PAPERPILOT_DATA_DIR`。
