@@ -156,7 +156,11 @@ def test_question_language_and_pdf_citations(workspace, question, claims, eviden
     encode_query.assert_called_once_with(query)
     assert complete.call_count == (2 if chinese else 1)
     if chinese:
-        assert complete.call_args_list[0].kwargs["messages"][1]["content"] == question
+        translation = complete.call_args_list[0].kwargs["messages"]
+        assert translation[1]["content"] == question
+        assert ("for a single academic paper" in translation[0]["content"]) == (
+            len(pdfs) > 1
+        )
     messages = complete.call_args.kwargs["messages"]
     assert ("Simplified Chinese" if chinese else "in English") in messages[0]["content"]
     assert question in messages[1]["content"]

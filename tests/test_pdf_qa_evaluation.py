@@ -5,9 +5,10 @@ import pytest
 from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 
-from paper_rag.api.main import QA_ERROR_HEADER
+from paper_rag.api.main import QA_ERROR_HEADER, AskResponse
 from paper_rag.evaluation.pdf_qa_evaluator import (
     Suite,
+    check_answer,
     run_case,
     run_pending_cases,
     summarize,
@@ -77,6 +78,23 @@ def test_comparison_checks_facts_excerpts_and_links(suite, mismatch):
     assert {name for name, passed in result["checks"].items() if not passed} == (
         {failed_check} if failed_check else set()
     )
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("第一篇长和宽均为100米，第二篇长宽各40米。", True),
+        ("第一篇长和宽均为100米，第二篇长40米、宽60米。", False),
+    ],
+)
+def test_virtual_space_accepts_equivalent_square_size_wording(suite, answer, expected):
+    case = next(case for case in suite.cases if case.id == "compare-virtual-space")
+    payload = mock_comparison_response(case, suite)
+    payload["answer"] = answer
+
+    checks = check_answer(case, suite.papers, AskResponse.model_validate(payload))
+
+    assert checks["key_facts"] is expected
 
 
 def test_provider_errors_do_not_count_as_incorrect_abstentions(suite):

@@ -46,7 +46,7 @@ def compare_papers(
     if budget.max_completion_tokens != llm_client.config.max_completion_tokens:
         raise ValueError("Context budget and LLM completion token limits must match.")
 
-    query = english_retrieval_query(question, llm_client)
+    query = english_retrieval_query(question, llm_client, comparison=True)
     paper_retriever = PaperRetriever(
         chunks=retriever.chunks,
         windows=retriever.windows,
