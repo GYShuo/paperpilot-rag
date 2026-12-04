@@ -41,12 +41,12 @@ uvx --from mlx-lm mlx_lm.server --host 127.0.0.1 --port 8012 \
   --model mlx-community/Qwen3-4B-Instruct-2507-4bit
 ```
 
-在另一个终端从项目目录启动 PaperPilot。`local` 是客户端占位值。问题和检索到的论文片段通过回环地址发给本机模型。[本机模型工作台](http://127.0.0.1:8001/workspace)
+在另一个终端从项目目录启动 PaperPilot。`local` 是客户端占位值。问题和检索到的论文片段通过回环地址发给本机模型。[本机模型工作台](http://127.0.0.1:8002/workspace)
 
 ```sh
 LLM_API_MODE=mlx LLM_API_KEY=local LLM_BASE_URL=http://127.0.0.1:8012/v1 \
   LLM_MODEL=mlx-community/Qwen3-4B-Instruct-2507-4bit LLM_TEMPERATURE=0 \
-  uv run --locked paper-rag --port 8001
+  uv run --locked paper-rag --port 8002
 ```
 
 MLX 模式由提示词要求模型输出 JSON，PaperPilot 会校验 JSON 和引用摘录。非 GPT-OSS 模型使用本地分词估算上下文预算。
