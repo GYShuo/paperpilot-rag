@@ -37,3 +37,15 @@ uv run --locked pytest -q
 ```
 
 测试用临时 PDF 和模拟模型覆盖论文入库、中文单篇问答、跨篇对比、证据不足和 PDF 回链，可以在无模型密钥的环境运行。检索评测和批量问答评测使用 QASPER，实验结果和复现说明见 [检索优化报告](docs/Day7_Retrieval_Optimization_Report.md)。
+
+## 中文问答评测
+
+先导入仓库自带的两篇 PDF，然后运行真实模型评测。默认使用本地配置，无需另开 Web 服务。
+
+```sh
+uv run --locked python scripts/evaluate_pdf_qa.py --revision "$(git rev-parse HEAD)"
+```
+
+[中文题集 v1](data/benchmarks/pdf_qa_zh_v1.json) 有 15 道题，覆盖单篇、跨篇和证据不足。默认报告写入 `storage/metadata/pdf_qa_zh_v1.report.json`，记录逐题答案、引用、耗时和检查结果。可以用 `--case compare-demographics` 只跑指定题目，或用 `--base-url http://127.0.0.1:8000` 评测已启动的服务。
+
+自动检查核对可答性、中文输出、关键字段与原文证据摘录，跨篇事实的语义归属仍需要人工复核。两篇 PDF 的结果用于观察回归，发布质量需要独立题集验证。

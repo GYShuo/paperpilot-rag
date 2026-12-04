@@ -1,0 +1,99 @@
+from pathlib import Path
+
+import httpx
+import pytest
+
+from paper_rag.evaluation.pdf_qa_evaluator import (
+    Suite,
+    run_case,
+    summarize,
+    validate_references,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def suite():
+    source = ROOT / "data/benchmarks/pdf_qa_zh_v1.json"
+    return Suite.model_validate_json(source.read_bytes())
+
+
+def test_reference_excerpts_match_bundled_pdfs(suite):
+    validate_references(suite, ROOT / "paper_pdf")
+
+
+def mock_comparison_response(case, suite):
+    return {
+        "answerable": True,
+        "answer": "第一篇共有28人，男女比14:14。[E1] 第二篇共有28人，男女比19:9。[E2]",
+        "citations": [
+            {
+                "evidence_id": f"E{index}",
+                "paper_id": suite.papers[item.paper].paper_id,
+                "paper_title": item.paper,
+                "page": f"Page {item.page}",
+                "page_number": item.page,
+                "source_url": (
+                    f"http://testserver/papers/{suite.papers[item.paper].paper_id}"
+                    f"/pdf#page={item.page}"
+                ),
+                "text": item.quote,
+            }
+            for index, item in enumerate(case.evidence, start=1)
+        ],
+    }
+
+
+@pytest.mark.parametrize("mismatch", [None, "fact", "excerpts", "link"])
+def test_comparison_checks_facts_excerpts_and_links(suite, mismatch):
+    case = next(case for case in suite.cases if case.id == "compare-demographics")
+    answer = mock_comparison_response(case, suite)
+    expected = "pass"
+    failed_check = None
+    if mismatch == "fact":
+        answer["answer"] = answer["answer"].replace("19:9", "20:8")
+        expected, failed_check = "check_failed", "key_facts"
+    elif mismatch == "excerpts":
+        answer["citations"][1]["text"] = "We needed a sample size of 28 participants."
+        expected, failed_check = "check_failed", "reference_excerpts"
+    elif mismatch == "link":
+        answer["citations"][1]["source_url"] = answer["citations"][1][
+            "source_url"
+        ].replace("#page=7", "#page=8")
+        expected, failed_check = "check_failed", "pdf_links"
+
+    with httpx.Client(
+        base_url="http://testserver",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=answer)),
+    ) as client:
+        result = run_case(client, case, suite.papers)
+
+    assert result["outcome"] == expected
+    assert {name for name, passed in result["checks"].items() if not passed} == (
+        {failed_check} if failed_check else set()
+    )
+
+
+def test_provider_errors_do_not_count_as_incorrect_abstentions(suite):
+    case = next(case for case in suite.cases if case.id == "missing-log-digest")
+    responses = iter(
+        [
+            httpx.Response(
+                200,
+                json={"answerable": False, "answer": "unanswerable", "citations": []},
+            ),
+            httpx.Response(502),
+        ]
+    )
+    with httpx.Client(
+        base_url="http://testserver",
+        transport=httpx.MockTransport(lambda request: next(responses)),
+    ) as client:
+        results = [run_case(client, case, suite.papers) for _ in range(2)]
+
+    summary = summarize(results)
+    assert summary["total"] == 2
+    assert summary["pass"] == summary["request_error"] == 1
+    assert summary["check_failed"] == 0
+    assert summary["checks"]["answerability"] == {"passed": 1, "total": 1}

@@ -1,0 +1,151 @@
+{
+  "version": 1,
+  "papers": {
+    "nepr": {
+      "filename": "Cant_Nobody_Stop_Me_Non-Euclidean_Portal_Reset_for_Continuous_Walking_in_Virtual_Reality.pdf",
+      "paper_id": "pdf-46a3efa1269a485b036aae4baca46aa3b8f63ab3fe60cb2ecf7023e3eae46b01"
+    },
+    "mrc": {
+      "filename": "MARR_arxiv.pdf",
+      "paper_id": "pdf-ca67c419d69642cd12b80c2cb02e3fa98b2835317ed227b3fe6413c43231114b"
+    }
+  },
+  "cases": [
+    {
+      "id": "nepr-participants",
+      "category": "single",
+      "papers": ["nepr"],
+      "question": "NEPR 论文的用户实验共有多少人？男性和女性各多少人？",
+      "reference_answer": "28 人，其中 14 名男性、14 名女性。",
+      "answer_patterns": ["28|二十八", "14\\s*[:：/比]\\s*14|男.{0,12}14.{0,12}女.{0,12}14|14.{0,6}男.{0,12}14.{0,6}女|(?:男女|男性和女性).{0,8}各.{0,4}14"],
+      "evidence": [{"paper": "nepr", "page": 6, "quote": "A total of 28 participants (male : female = 14 : 14)"}]
+    },
+    {
+      "id": "nepr-headset",
+      "category": "single",
+      "papers": ["nepr"],
+      "question": "实验中用的是哪款 VR 头显？",
+      "reference_answer": "HTC VIVE Cosmos Elite。",
+      "answer_patterns": ["VIVE\\s+Cosmos\\s+Elite"],
+      "evidence": [{"paper": "nepr", "page": 6, "quote": "using HTC VIVE Cosmos Elite HMD"}]
+    },
+    {
+      "id": "nepr-conditions",
+      "category": "single",
+      "papers": ["nepr"],
+      "question": "NEPR 用户研究比较了哪三种重置方法？请给出缩写。",
+      "reference_answer": "原地转身 TiP、非欧几里得传送门重置 NEPR、混合方法 Hm。",
+      "answer_patterns": ["\\bTiP\\b", "\\bNEPR\\b", "\\bHm\\b"],
+      "evidence": [{"paper": "nepr", "page": 5, "quote": "Turn-in-Place (TiP) as the baseline, our proposed portal reset (NEPR), and a Hybrid method (Hm) combining both."}]
+    },
+    {
+      "id": "nepr-preference",
+      "category": "single",
+      "papers": ["nepr"],
+      "question": "哪一种重置方法获得最多的第一选择？有多少名参与者首选它？",
+      "reference_answer": "混合方法 Hm，17 人把它作为首选。",
+      "answer_patterns": ["\\bHm\\b|混合", "17|十七"],
+      "evidence": [{"paper": "nepr", "page": 7, "quote": "17 (60.71%) participants preferred Hm"}]
+    },
+    {
+      "id": "mrc-participants",
+      "category": "single",
+      "papers": ["mrc"],
+      "question": "MRC 用户实验实际有多少人？男女比例是多少？",
+      "reference_answer": "28 人，男比女为 19:9。",
+      "answer_patterns": ["28|二十八", "19\\s*[:：/比]\\s*9|男.{0,12}19.{0,12}女.{0,12}9|19.{0,6}男.{0,12}9.{0,6}女"],
+      "evidence": [{"paper": "mrc", "page": 7, "quote": "A total of 28 people (male:female = 19 : 9)"}]
+    },
+    {
+      "id": "mrc-duration",
+      "category": "single",
+      "papers": ["mrc"],
+      "question": "MRC 论文的用户实验中，每人体验每种重置技术多长时间？",
+      "reference_answer": "每种方法 90 秒。",
+      "answer_patterns": ["(?:90|九十)\\s*秒|1[.．]5\\s*分钟|一分半"],
+      "evidence": [{"paper": "mrc", "page": 7, "quote": "Each participant experienced RDW for 90 seconds with each reset technique."}]
+    },
+    {
+      "id": "mrc-obstacles",
+      "category": "single",
+      "papers": ["mrc"],
+      "question": "用户实验在真实场地安装了实体障碍物吗？参与者到达障碍物边界时怎么处理？",
+      "reference_answer": "没有安装实体障碍物，到达预设的障碍物边界时执行重置。",
+      "answer_patterns": ["没有|未安装|并未|不安装", "重置|reset"],
+      "evidence": [{"paper": "mrc", "page": 7, "quote": "We did not install actual obstacles, but instead performed a reset when a user reached the boundary of an obstacle"}]
+    },
+    {
+      "id": "mrc-rewards",
+      "category": "single",
+      "papers": ["mrc"],
+      "question": "MRC 的奖励函数由哪三类子奖励组成？",
+      "reference_answer": "重置奖励 Rr、行走距离奖励 Rd、可见区域面积奖励 Ra。",
+      "answer_patterns": ["重置|重设|重定向|reset|R_?r", "距离|distance|R_?d", "可见|视野|面积|visible|R_?a"],
+      "evidence": [{"paper": "mrc", "page": 4, "quote": "where R consists of three sub-reward functions, Rr, Rd, and Ra"}]
+    },
+    {
+      "id": "compare-demographics",
+      "category": "comparison",
+      "papers": ["nepr", "mrc"],
+      "question": "两篇论文的用户实验各有多少名参与者？请分别给出男女比例。",
+      "reference_answer": "NEPR 为 28 人，男女比 14:14；MRC 为 28 人，男女比 19:9。",
+      "answer_patterns": ["28|二十八", "14\\s*[:：/比]\\s*14|男.{0,12}14.{0,12}女.{0,12}14|14.{0,6}男.{0,12}14.{0,6}女|(?:男女|男性和女性).{0,8}各.{0,4}14", "19\\s*[:：/比]\\s*9|男.{0,12}19.{0,12}女.{0,12}9|19.{0,6}男.{0,12}9.{0,6}女"],
+      "evidence": [
+        {"paper": "nepr", "page": 6, "quote": "A total of 28 participants (male : female = 14 : 14)"},
+        {"paper": "mrc", "page": 7, "quote": "A total of 28 people (male:female = 19 : 9)"}
+      ]
+    },
+    {
+      "id": "compare-virtual-space",
+      "category": "comparison",
+      "papers": ["nepr", "mrc"],
+      "question": "两篇论文的用户实验分别使用了多大的虚拟场景？请给出长和宽，单位是米。",
+      "reference_answer": "NEPR 的虚拟城市为 100×100 米，MRC 的虚拟地牢为 40×40 米。",
+      "answer_patterns": ["100\\s*(?:米|m)?\\s*[×xX*乘]\\s*100", "40\\s*(?:米|m)?\\s*[×xX*乘]\\s*40"],
+      "evidence": [
+        {"paper": "nepr", "page": 6, "quote": "is 100 × 100m2"},
+        {"paper": "mrc", "page": 7, "quote": "dungeon-like environment of 40×40 m2"}
+      ]
+    },
+    {
+      "id": "compare-recruitment-payment",
+      "category": "comparison",
+      "papers": ["nepr", "mrc"],
+      "question": "两篇论文的用户实验分别给每位参与者多少美元的报酬？",
+      "reference_answer": "NEPR 为 12 美元，MRC 为 8 美元。",
+      "answer_patterns": ["(?<!\\d)12(?!\\d)|十二", "(?<!\\d)8(?!\\d)|八", "美元|\\$|USD"],
+      "evidence": [
+        {"paper": "nepr", "page": 6, "quote": "advertisements offering $12 for participation"},
+        {"paper": "mrc", "page": 7, "quote": "pay them 8 US dollars"}
+      ]
+    },
+    {
+      "id": "missing-log-digest",
+      "category": "unanswerable",
+      "papers": ["nepr"],
+      "question": "NEPR 论文明确给出了原始参与者轨迹日志的 SHA-256 校验和吗？只有论文原文明确列出校验和值时才回答。",
+      "reference_answer": "原文未给出可引用的确切校验和值。"
+    },
+    {
+      "id": "missing-device-serial",
+      "category": "unanswerable",
+      "papers": ["mrc"],
+      "question": "实验中第一台 HTC VIVE Cosmos Elite 头显的出厂序列号是多少？请只给出论文明确列出的序列号。",
+      "reference_answer": "原文给出了头显型号，未列出设备序列号。"
+    },
+    {
+      "id": "missing-per-participant-age",
+      "category": "unanswerable",
+      "papers": ["nepr", "mrc"],
+      "question": "请列出两篇论文每位参与者的个人年龄，按原论文的参与者编号逐条对应。",
+      "reference_answer": "两篇论文给出了汇总年龄信息，未提供编号与个人年龄的对应表。"
+    },
+    {
+      "id": "missing-shared-participant-ids",
+      "category": "unanswerable",
+      "papers": ["nepr", "mrc"],
+      "question": "两篇论文中哪些实验参与者是同一个人？请给出论文明确列出的参与者跨研究对应编号。",
+      "reference_answer": "没有可用于识别跨研究重合个体的对应编号。"
+    }
+  ]
+}
