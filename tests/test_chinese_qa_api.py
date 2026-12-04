@@ -80,13 +80,15 @@ def workspace(tmp_path, monkeypatch):
         yield client, embedder.encode_query, provider.chat.completions.create
 
 
-def upload_pdf(client, name, evidence, *, first_page_text=None):
+def upload_pdf(client, name, evidence, *, first_page_text=None, extra_pages=()):
     with pymupdf.open() as document:
         document.set_metadata({"title": name})
         first_page = document.new_page()
         if first_page_text is not None:
             first_page.insert_text((72, 72), first_page_text)
         document.new_page().insert_text((72, 72), evidence)
+        for text in extra_pages:
+            document.new_page().insert_text((72, 72), text)
         pdf = document.tobytes()
 
     response = client.post("/papers", files={"file": (f"{name}.pdf", pdf)})
@@ -215,6 +217,57 @@ def test_comparison_ranks_matching_evidence_from_each_paper_first(workspace):
         (second, SECOND_EVIDENCE),
     ]
     encode_query.assert_called_once_with(ENGLISH_QUERY)
+
+
+@pytest.mark.parametrize(("mode", "status"), [("mlx", 200), ("openai", 502)])
+def test_incomplete_comparison_retries_only_in_mlx_mode(
+    workspace, monkeypatch, mode, status
+):
+    client, encode_query, complete = workspace
+    config = api.LLMConfig().model_copy(update={"api_mode": mode})
+    monkeypatch.setattr(api, "LLMConfig", lambda: config)
+    first, _ = upload_pdf(
+        client, "Paper 1", FIRST_EVIDENCE, extra_pages=("Introduction.", "Methods.")
+    )
+    second, _ = upload_pdf(
+        client, "Paper 2", SECOND_EVIDENCE, extra_pages=("Background.", "Conclusion.")
+    )
+    first_claim = {
+        "text": "第一篇有 28 人。",
+        "citations": [{"evidence_id": "E1", "quote": "28 participants"}],
+    }
+    second_claim = {
+        "text": "第二篇有 16 人。",
+        "citations": [{"evidence_id": "E2", "quote": "16 participants"}],
+    }
+    complete.side_effect = [
+        model_response(query=ENGLISH_QUERY),
+        model_response(claims=[first_claim]),
+        model_response(claims=[first_claim, second_claim]),
+    ]
+
+    response = client.post(
+        "/ask", json={"question": CHINESE_QUESTION, "paper_ids": [first, second]}
+    )
+
+    assert response.status_code == status, response.text
+    encode_query.assert_called_once_with(ENGLISH_QUERY)
+    if mode == "mlx":
+        assert complete.call_count == 3
+        full, focused = [
+            call.kwargs["messages"][1]["content"]
+            for call in complete.call_args_list[1:]
+        ]
+        evidence_header = re.compile(r"^\[E\d+\] Paper:", re.MULTILINE)
+        assert len(evidence_header.findall(full)) == 6
+        assert len(evidence_header.findall(focused)) == 4
+        assert [item["paper_id"] for item in response.json()["citations"]] == [
+            first,
+            second,
+        ]
+    else:
+        assert complete.call_count == 2
+        assert response.headers[QA_ERROR_HEADER] == "answer_validation_failed"
 
 
 def test_comparison_identifies_the_paper_missing_from_context(workspace, monkeypatch):

@@ -49,7 +49,7 @@ LLM_API_MODE=mlx LLM_API_KEY=local LLM_BASE_URL=http://127.0.0.1:8012/v1 \
   uv run --locked paper-rag --port 8002
 ```
 
-MLX 模式由提示词要求模型输出 JSON，PaperPilot 会校验 JSON 和引用摘录。非 GPT-OSS 模型使用本地分词估算上下文预算。
+MLX 模式由提示词要求模型输出 JSON，PaperPilot 会校验 JSON 和引用摘录。非 GPT-OSS 模型使用本地分词估算上下文预算。跨篇答案漏引论文时，MLX 模式会尝试用每篇排序靠前的片段重新生成一次，完整覆盖所选论文的答案才会显示。
 
 工作台标题会显示配置的模型和连接方式。成功的回答也会标明该次请求使用的模型，方便在不同工作台之间比较。
 

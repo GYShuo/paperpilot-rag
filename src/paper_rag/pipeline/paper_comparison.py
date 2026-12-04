@@ -1,4 +1,4 @@
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import cache
 from heapq import merge
@@ -12,8 +12,9 @@ from paper_rag.generation.answer_parser import (
 )
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import LLMClient
-from paper_rag.generation.prompt_builder import prepare_prompt
+from paper_rag.generation.prompt_builder import PreparedPrompt, prepare_prompt
 from paper_rag.generation.query_translation import english_retrieval_query
+from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.retrieval.paper_retriever import PaperRetriever
 from paper_rag.retrieval.windowed_dense_retriever import WindowedDenseRetriever
 
@@ -62,15 +63,18 @@ def compare_papers(
         replace(hit, rank=rank)
         for rank, hit in enumerate(islice(ranked, top_k), start=1)
     ]
-    prepared = prepare_prompt(
-        question=question,
-        ranked_results=candidates,
-        count_tokens=count_tokens,
-        budget=budget,
-        paper_titles=paper_titles,
-        cited_claims=cited_claims,
-    )
 
+    def prepare_comparison(ranked_results: Sequence[RankedChunkLike]) -> PreparedPrompt:
+        return prepare_prompt(
+            question=question,
+            ranked_results=ranked_results,
+            count_tokens=count_tokens,
+            budget=budget,
+            paper_titles=paper_titles,
+            cited_claims=cited_claims,
+        )
+
+    prepared = prepare_comparison(candidates)
     packed = prepared.packed_context
     covered_papers = {block.chunk.paper_id for block in packed.selected}
     missing = tuple(
@@ -88,11 +92,31 @@ def compare_papers(
     parse = parse_claims if cited_claims else parse_answer
     answer = parse(generation.data, packed)
 
-    if (
-        answer.answerable
-        and {citation.chunk.paper_id for citation in answer.citations}
-        != required_papers
-    ):
-        raise AnswerValidationError("A comparison must cite each selected paper.")
+    def covers_all_papers(result: ValidatedAnswer) -> bool:
+        return {
+            citation.chunk.paper_id for citation in result.citations
+        } == required_papers
 
-    return answer
+    if not answer.answerable or covers_all_papers(answer):
+        return answer
+
+    # A small local model can omit a paper when the prompt has many passages.
+    # Retry once with the highest-ranked passages from each paper already retrieved.
+    focus_size = 2 * len(paper_titles)
+    if (
+        cited_claims
+        and llm_client.config.api_mode == "mlx"
+        and len(candidates) > focus_size
+    ):
+        focused_prompt = prepare_comparison(candidates[:focus_size])
+        focused = focused_prompt.packed_context
+        if (
+            focused.text != packed.text
+            and {block.chunk.paper_id for block in focused.selected} == required_papers
+        ):
+            generation = llm_client.generate_json(focused_prompt.messages)
+            revised = parse(generation.data, focused)
+            if covers_all_papers(revised):
+                return revised
+
+    raise AnswerValidationError("A comparison must cite each selected paper.")
