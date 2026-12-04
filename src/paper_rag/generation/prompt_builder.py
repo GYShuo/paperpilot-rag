@@ -20,10 +20,10 @@ _SYSTEM_PROMPT = (
     "Give a concise, direct answer. For yes/no questions, answer yes or no. "
     "For extractive questions, preserve the original wording when possible.\n"
     "Cite only evidence IDs from the supplied blocks that support the answer. "
-    "Use bare IDs such as E1 in the citations array, and do not repeat IDs.\n"
-    "If evidence is missing or insufficient, do not guess.\n"
 )
 _ANSWER_FORMAT = (
+    "Use bare IDs such as E1 in the citations array, and do not repeat IDs.\n"
+    "If evidence is missing or insufficient, do not guess.\n"
     "Return only a JSON object with exactly three fields:\n"
     '- "answer": a string.\n'
     '- "answerable": a boolean.\n'
@@ -56,7 +56,8 @@ CLAIM_FORMAT = (
     'Return only a JSON object {"claims": [{"text": "...", "citations": '
     '[{"evidence_id": "E1", "quote": "..."}]}]}. '
     "Write the answer as concise, self-contained claims in the requested language. "
-    "Do not put evidence IDs in the claim text. Every claim needs a citation. "
+    "Use each evidence ID once per claim. Every claim needs a citation. "
+    "The claim text should contain the answer without citation markers. "
     "Copy a short continuous quote verbatim from each cited block in the original language, "
     "including the requested quantities, units, or terms. "
     'If you cannot support an answer, return {"claims": []}.'

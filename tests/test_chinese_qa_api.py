@@ -16,6 +16,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError
 from paper_rag.api import main as api
 from paper_rag.api.main import QA_ERROR_HEADER, create_app
 from paper_rag.api.web import app as workspace_app
+from paper_rag.data.paper_library import PaperLibrary
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
 
@@ -135,7 +136,15 @@ def test_question_language_and_pdf_citations(workspace, question, claims, eviden
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["answer"] == ("\n".join(claims) or "unanswerable")
-    assert result["claims"] == model_claims
+    assert result["claims"] == [
+        {
+            "text": claim["text"],
+            "citations": [
+                {**citation, "precise": True} for citation in claim["citations"]
+            ],
+        }
+        for claim in model_claims
+    ]
     assert result["answerable"] is bool(citations)
     encode_query.assert_called_once_with(query)
     assert complete.call_count == (2 if chinese else 1)
@@ -370,3 +379,44 @@ def test_rejects_oversized_pdf_before_enqueuing(workspace, monkeypatch):
     response = client.post("/paper-imports", files={"file": ("large.pdf", b"bigger")})
     assert response.status_code == 413
     assert client.get("/paper-imports").json() == []
+
+
+def test_archiving_hides_a_paper_from_questions_and_can_be_reversed(workspace):
+    client, _, _ = workspace
+    paper_id, pdf = upload_pdf(client, "Paper", FIRST_EVIDENCE)
+    assert client.post(f"/papers/{paper_id}/archive").json()["status"] == "archived"
+    assert client.get("/papers").json() == []
+    assert client.get("/papers?include_archived=true").json()[0]["status"] == "archived"
+    assert client.get(f"/papers/{paper_id}/pdf").content == pdf
+    response = client.post(
+        "/ask", json={"question": ENGLISH_QUERY, "paper_ids": [paper_id]}
+    )
+    assert response.status_code == 409
+    assert client.post(f"/papers/{paper_id}/restore").json()["status"] == "ready"
+
+
+def test_failed_rebuild_keeps_the_published_index_until_success(
+    workspace, monkeypatch, tmp_path
+):
+    client, _, _ = workspace
+    paper_id, pdf = upload_pdf(client, "Paper v1", FIRST_EVIDENCE)
+    library = PaperLibrary(tmp_path / "library.db")
+    [original] = library.list_papers()
+    import_pdf = api.import_paper_pdf
+
+    def fail_rebuild(*args, **kwargs):
+        raise RuntimeError("simulated encoder failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "import_paper_pdf", fail_rebuild)
+        accepted = client.post(f"/papers/{paper_id}/reindex")
+        assert accepted.json()["kind"] == "rebuild"
+        wait_for_job(client, paper_id, "failed")
+        assert library.list_papers() == [original]
+
+    monkeypatch.setattr(api, "import_paper_pdf", import_pdf)
+    assert client.post(f"/paper-imports/{paper_id}/retry").status_code == 202
+    wait_for_job(client, paper_id, "ready", attempts=2)
+    [updated] = library.list_papers()
+    assert updated.index_dir != original.index_dir
+    assert client.get(f"/papers/{paper_id}/pdf").content == pdf

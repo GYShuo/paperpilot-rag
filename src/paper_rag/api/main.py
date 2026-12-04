@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from paper_rag.api.uploads import store_pdf
-from paper_rag.data.import_jobs import ImportJob, ImportJobs, ImportStatus
+from paper_rag.data.import_jobs import ImportJob, ImportJobs, ImportKind, ImportStatus
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
 from paper_rag.data.pdf_parser import PaperPDFError
 from paper_rag.generation.answer_parser import AnswerValidationError
@@ -88,6 +88,7 @@ class ImportResponse(BaseModel):
     status: ImportStatus
     error: str | None
     attempts: int
+    kind: ImportKind
 
 
 class AskRequest(BaseModel):
@@ -110,6 +111,7 @@ class CitationResponse(BaseModel):
 class ClaimCitationResponse(BaseModel):
     evidence_id: str
     quote: str
+    precise: bool = True
 
 
 class ClaimResponse(BaseModel):
@@ -162,9 +164,12 @@ def create_app(
                 Path(job.pdf_path),
                 library,
                 index_root,
-                title_fallback=Path(job.filename).stem,
+                title_fallback=(
+                    job.filename if job.kind == "rebuild" else Path(job.filename).stem
+                ),
                 max_pages=MAX_PDF_PAGES,
                 expected_paper_id=job.paper_id,
+                rebuild=job.kind == "rebuild",
             )
 
     @asynccontextmanager
@@ -236,12 +241,40 @@ def create_app(
         return get_import_job(paper_id)
 
     @app.get("/papers")
-    def list_papers() -> list[PaperResponse]:
-        return [paper_response(record) for record in library.list_papers()]
+    def list_papers(include_archived: bool = False) -> list[PaperResponse]:
+        return [
+            paper_response(record)
+            for record in library.list_papers()
+            if include_archived or record.status != "archived"
+        ]
 
     @app.get("/papers/{paper_id}")
     def get_paper(paper_id: str) -> PaperResponse:
         return paper_response(get_papers([paper_id])[0])
+
+    @app.post("/papers/{paper_id}/archive")
+    def archive_paper(paper_id: str) -> PaperResponse:
+        record = library.set_archived(paper_id, True)
+        if record is None:
+            raise HTTPException(status_code=404, detail="找不到该论文。")
+        return paper_response(record)
+
+    @app.post("/papers/{paper_id}/restore")
+    def restore_paper(paper_id: str) -> PaperResponse:
+        record = library.set_archived(paper_id, False)
+        if record is None:
+            raise HTTPException(status_code=404, detail="找不到该论文。")
+        return paper_response(record)
+
+    @app.post(
+        "/papers/{paper_id}/reindex", status_code=202, response_model=ImportResponse
+    )
+    def reindex_paper(paper_id: str) -> ImportJob:
+        record = get_papers([paper_id])[0]
+        pdf_path = Path(record.pdf_path)
+        if not pdf_path.is_file():
+            raise HTTPException(status_code=404, detail="原文 PDF 不可用。")
+        return jobs.enqueue_rebuild(paper_id, record.title, pdf_path)
 
     @app.get(
         "/papers/{paper_id}/pdf",
@@ -298,6 +331,10 @@ def create_app(
         paper_ids = list(dict.fromkeys(payload.paper_ids))
         selected = get_papers(paper_ids)
         for record in selected:
+            if record.status == "archived":
+                raise HTTPException(
+                    status_code=409, detail=f"论文已归档：{record.title}。"
+                )
             if paper_response(record).status != "ready":
                 raise HTTPException(
                     status_code=503,
@@ -402,7 +439,9 @@ def create_app(
                     text=claim.text,
                     citations=[
                         ClaimCitationResponse(
-                            evidence_id=item.evidence.evidence_id, quote=item.quote
+                            evidence_id=item.evidence.evidence_id,
+                            quote=item.quote,
+                            precise=item.precise,
                         )
                         for item in claim.citations
                     ],

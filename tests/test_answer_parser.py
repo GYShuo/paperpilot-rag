@@ -190,7 +190,6 @@ def test_claims_generate_an_answer_and_include_verified_quotes(packed_context):
     ("citations", "message"),
     [
         ([], "Invalid claims payload"),
-        ([{"evidence_id": "E1", "quote": "SGD"}], "quote does not appear"),
         ([{"evidence_id": "E3", "quote": "Adam"}], "Unknown evidence ID"),
         ([{"evidence_id": "E1", "quote": "Adam"}] * 2, "repeated an evidence ID"),
     ],
@@ -200,3 +199,23 @@ def test_claims_reject_invalid_references(packed_context, citations, message):
         parse_claims(
             {"claims": [{"text": "Adam", "citations": citations}]}, packed_context
         )
+
+
+@pytest.mark.parametrize("citation", ["E1", {"evidence_id": "E1", "quote": "SGD"}])
+def test_full_original_block_is_used_when_no_exact_quote_is_available(
+    packed_context, citation
+):
+    result = parse_claims(
+        {"claims": [{"text": "使用 Adam。", "citations": [citation]}]}, packed_context
+    )
+    excerpt = result.claims[0].citations[0]
+    assert excerpt.quote == "Adam"
+    assert excerpt.precise is False
+
+
+def test_legacy_answer_keeps_resolved_sources_without_claims(packed_context):
+    result = parse_claims(
+        {"answer": "Adam", "answerable": True, "citations": ["E1"]}, packed_context
+    )
+    assert result.citation_ids == ("E1",)
+    assert result.claims == ()

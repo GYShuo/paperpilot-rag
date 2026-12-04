@@ -78,7 +78,7 @@ class PaperLibrary:
                     title = excluded.title,
                     pdf_path = excluded.pdf_path,
                     index_dir = excluded.index_dir,
-                    status = excluded.status
+                    status = CASE WHEN papers.status = 'archived' THEN 'archived' ELSE excluded.status END
                 """,
                 (
                     paper.paper_id,
@@ -104,3 +104,15 @@ class PaperLibrary:
                 "SELECT * FROM papers ORDER BY created_at, paper_id"
             ).fetchall()
             return [PaperRecord(**dict(row)) for row in rows]
+
+    def set_archived(self, paper_id: str, archived: bool) -> PaperRecord | None:
+        """Hide a paper from question answering while preserving existing sources."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                UPDATE papers SET status = ? WHERE paper_id = ?
+                RETURNING *
+                """,
+                ("archived" if archived else "ready", paper_id),
+            ).fetchone()
+            return PaperRecord(**dict(row)) if row else None

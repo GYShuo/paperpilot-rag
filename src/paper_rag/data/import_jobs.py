@@ -3,11 +3,13 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from time import time
 from typing import Literal
 
 ImportStatus = Literal["queued", "indexing", "ready", "failed"]
-_JOB_COLUMNS = "paper_id, filename, pdf_path, status, error, attempts"
+ImportKind = Literal["import", "rebuild"]
+_JOB_COLUMNS = "paper_id, filename, pdf_path, status, error, attempts, kind"
 
 
 @dataclass(frozen=True)
@@ -18,6 +20,7 @@ class ImportJob:
     status: ImportStatus
     error: str | None
     attempts: int
+    kind: ImportKind
 
 
 class ImportJobs:
@@ -25,13 +28,15 @@ class ImportJobs:
 
     def __init__(self, database_path: Path):
         self.database_path = database_path
+        self._schema_lock = Lock()
+        self._initialized = False
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.database_path)) as connection:
-            connection.row_factory = sqlite3.Row
+    def _initialize(self, connection: sqlite3.Connection) -> None:
+        with self._schema_lock:
+            if self._initialized:
+                return
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS paper_imports (
@@ -43,10 +48,27 @@ class ImportJobs:
                         attempts INTEGER NOT NULL DEFAULT 0,
                         worker_token TEXT,
                         lease_until REAL,
-                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        kind TEXT NOT NULL DEFAULT 'import'
                     )
                     """
                 )
+                columns = connection.execute(
+                    "PRAGMA table_info(paper_imports)"
+                ).fetchall()
+                if "kind" not in {row["name"] for row in columns}:
+                    connection.execute(
+                        "ALTER TABLE paper_imports ADD COLUMN kind TEXT NOT NULL DEFAULT 'import'"
+                    )
+            self._initialized = True
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            connection.row_factory = sqlite3.Row
+            self._initialize(connection)
+            with connection:
                 yield connection
 
     def enqueue(self, paper_id: str, filename: str, pdf_path: Path) -> ImportJob:
@@ -55,6 +77,27 @@ class ImportJobs:
                 """
                 INSERT INTO paper_imports (paper_id, filename, pdf_path)
                 VALUES (?, ?, ?) ON CONFLICT(paper_id) DO NOTHING
+                """,
+                (paper_id, filename, str(pdf_path.resolve())),
+            )
+            row = connection.execute(
+                f"SELECT {_JOB_COLUMNS} FROM paper_imports WHERE paper_id = ?",
+                (paper_id,),
+            ).fetchone()
+            return ImportJob(**dict(row))
+
+    def enqueue_rebuild(
+        self, paper_id: str, filename: str, pdf_path: Path
+    ) -> ImportJob:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO paper_imports (paper_id, filename, pdf_path, kind)
+                VALUES (?, ?, ?, 'rebuild')
+                ON CONFLICT(paper_id) DO UPDATE SET
+                    kind = 'rebuild', status = 'queued', error = NULL,
+                    filename = excluded.filename, pdf_path = excluded.pdf_path
+                WHERE paper_imports.status IN ('ready', 'failed')
                 """,
                 (paper_id, filename, str(pdf_path.resolve())),
             )

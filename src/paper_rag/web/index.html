@@ -88,6 +88,8 @@
   .paper span { overflow-wrap: anywhere; }
   .paper small { display: block; color: var(--muted); }
   .paper.disabled { color: var(--muted); cursor: default; }
+  .paper-actions { display: flex; gap: 8px; margin: -5px 0 5px 22px; font-size: 12px; }
+  .archive-toggle { color: var(--muted); font-size: 13px; }
   .room { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
   .room-head { padding: 12px 24px; border-bottom: 1px solid var(--line); }
   .room-head h2 { font-size: 16px; }
@@ -166,6 +168,7 @@
     <p id="upload-note" class="feedback" role="status" hidden></p>
     <div id="import-jobs" class="import-list" aria-label="导入任务" hidden></div>
     <input class="search" id="filter" type="search" placeholder="按标题查找论文" aria-label="按标题查找论文">
+    <label class="archive-toggle"><input id="show-archived" type="checkbox"> 显示已归档论文</label>
     <div class="toolbar">
       <output id="count">已选 0 篇</output>
       <button class="link-button" id="select" type="button" disabled>批量选择</button>
@@ -255,7 +258,10 @@
   function renderPapers() {
     const list = get("papers");
     const query = get("filter").value.trim().toLowerCase();
-    const papers = state.papers.filter((paper) => paper.title.toLowerCase().includes(query));
+    const visible = state.papers.filter(
+      (paper) => paper.status !== "archived" || get("show-archived").checked,
+    );
+    const papers = visible.filter((paper) => paper.title.toLowerCase().includes(query));
     list.replaceChildren();
     if (state.listError) {
       list.append(element("p", state.listError, "feedback error"));
@@ -264,7 +270,7 @@
       retry.addEventListener("click", refreshPapers);
       list.append(retry);
     } else if (!papers.length) {
-      const message = state.papers.length ? "没有匹配的论文。" : "上传 PDF 后可以开始提问。";
+      const message = visible.length ? "没有匹配的论文。" : "上传 PDF 后可以开始提问。";
       list.append(element("p", message, "feedback"));
     }
     for (const paper of papers) {
@@ -276,7 +282,9 @@
       checkbox.checked = state.selected.has(paper.paper_id);
       label.classList.toggle("checked", checkbox.checked);
       label.classList.toggle("disabled", checkbox.disabled);
-      if (checkbox.disabled) title.append(element("small", "索引不可用"));
+      if (checkbox.disabled) {
+        title.append(element("small", paper.status === "archived" ? "已归档" : "索引不可用"));
+      }
       checkbox.addEventListener("change", () => {
         if (checkbox.checked && state.selected.size >= selectionLimit) {
           checkbox.checked = false;
@@ -289,14 +297,23 @@
         syncSelection();
       });
       label.append(checkbox, title);
-      list.append(label);
+      const entry = element("div");
+      entry.append(label);
+      const actions = element("div", "", "paper-actions");
+      if (paper.status === "archived") {
+        actions.append(paperAction(paper, "恢复", "restore"));
+      } else {
+        actions.append(paperAction(paper, "重建索引", "reindex"), paperAction(paper, "归档", "archive"));
+      }
+      entry.append(actions);
+      list.append(entry);
     }
     syncSelection();
   }
 
   async function refreshPapers() {
     try {
-      state.papers = await request("/papers");
+      state.papers = await request("/papers?include_archived=true");
       state.listError = "";
       const ready = state.papers.filter((paper) => paper.status === "ready");
       const ids = new Set(ready.map((paper) => paper.paper_id));
@@ -316,6 +333,30 @@
     node.classList.toggle("error", isError);
   }
 
+  function paperAction(paper, label, action) {
+    const button = element("button", label, "link-button");
+    button.type = "button";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await request(`/papers/${encodeURIComponent(paper.paper_id)}/${action}`, { method: "POST" });
+        if (action === "reindex") {
+          state.activeImports.add(paper.paper_id);
+          uploadNote(`已提交重建 · ${paper.title}`);
+          await refreshImports();
+        } else {
+          uploadNote(`${action === "archive" ? "已归档" : "已恢复"} · ${paper.title}`);
+          await refreshPapers();
+        }
+      } catch (error) {
+        uploadNote(error.message, true);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    return button;
+  }
+
   async function refreshImports() {
     const refresh = ++importRefresh;
     clearTimeout(importTimer);
@@ -324,21 +365,23 @@
       const jobs = await request("/paper-imports");
       if (refresh !== importRefresh) return;
       const labels = { queued: "等待导入", indexing: "正在构建索引", failed: "导入失败" };
+      const rebuildLabels = { queued: "等待重建", indexing: "正在重建索引", failed: "重建索引失败" };
       list.replaceChildren();
       const visible = jobs.filter((job) => job.status !== "ready");
       list.hidden = !visible.length;
       for (const job of visible) {
         const row = element("div", "", "import-job");
-        row.append(element("p", `${job.filename} · ${labels[job.status]}`, "feedback"));
+        const status = (job.kind === "rebuild" ? rebuildLabels : labels)[job.status];
+        row.append(element("p", `${job.filename} · ${status}`, "feedback"));
         if (job.status === "failed") {
           row.append(element("p", job.error, "feedback error"));
-          const retry = element("button", "重试导入", "link-button");
+          const retry = element("button", job.kind === "rebuild" ? "重试重建" : "重试导入", "link-button");
           retry.type = "button";
           retry.addEventListener("click", async () => {
             retry.disabled = true;
             try {
               await request(`/paper-imports/${encodeURIComponent(job.paper_id)}/retry`, { method: "POST" });
-              state.selectAfterImport.add(job.paper_id);
+              if (job.kind !== "rebuild") state.selectAfterImport.add(job.paper_id);
               await refreshImports();
             } catch (error) {
               retry.disabled = false;
@@ -453,9 +496,16 @@
       for (const claim of result.claims) {
         const section = element("div", "", "answer-claim");
         section.append(element("p", claim.text));
-        for (const { evidence_id, quote } of claim.citations) {
+        for (const { evidence_id, quote, precise } of claim.citations) {
           const excerpt = element("blockquote", "", "claim-quote");
-          excerpt.append(referenceButton(evidence_id, references.get(evidence_id)), " ", quote);
+          const reference = referenceButton(evidence_id, references.get(evidence_id));
+          if (precise === false) {
+            const details = element("details");
+            details.append(element("summary", "查看原文段落"), element("p", quote));
+            excerpt.append(reference, details);
+          } else {
+            excerpt.append(reference, " ", quote);
+          }
           section.append(excerpt);
         }
         body.append(section);
@@ -497,6 +547,7 @@
     showLibrary(!get("library").classList.contains("open"));
   });
   get("filter").addEventListener("input", renderPapers);
+  get("show-archived").addEventListener("change", renderPapers);
   get("select").addEventListener("click", () => {
     for (const paper of state.papers) {
       if (state.selected.size >= selectionLimit) break;

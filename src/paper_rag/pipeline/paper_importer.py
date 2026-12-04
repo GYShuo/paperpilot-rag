@@ -1,5 +1,6 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
 from paper_rag.data.pdf_parser import PaperPDFError, parse_paper_pdf
@@ -16,6 +17,7 @@ def import_paper_pdf(
     title_fallback: str | None = None,
     max_pages: int | None = None,
     expected_paper_id: str | None = None,
+    rebuild: bool = False,
 ) -> tuple[PaperRecord, bool]:
     """Import a PDF and report whether a completed index was reused."""
     if batch_size <= 0:
@@ -37,16 +39,22 @@ def import_paper_pdf(
         None,
     )
 
-    if registered is not None:
-        previous_dir = Path(registered.index_dir)
-        try:
-            return library.register_indexed_paper(paper, pdf_path, previous_dir), True
-        except (FileNotFoundError, EOFError, TypeError, ValueError):
-            if previous_dir == index_dir and index_dir.exists():
-                raise
+    if not rebuild:
+        previous_dir = (
+            Path(registered.index_dir) if registered is not None else index_dir
+        )
+        for candidate in dict.fromkeys((previous_dir, index_dir)):
+            if candidate.is_dir():
+                try:
+                    return library.register_indexed_paper(
+                        paper, pdf_path, candidate
+                    ), True
+                except (OSError, EOFError, TypeError, ValueError):
+                    # Leave existing files in place for requests already using them.
+                    continue
 
-    if index_dir.exists():
-        return library.register_indexed_paper(paper, pdf_path, index_dir), True
+    if rebuild or index_dir.exists():
+        index_dir = index_dir.with_name(f"{paper.paper_id}-{uuid4().hex}")
 
     # Load the encoder only when a new index is needed.
     from paper_rag.pipeline.windowed_index_builder import build_windowed_index

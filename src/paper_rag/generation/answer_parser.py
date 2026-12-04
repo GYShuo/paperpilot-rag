@@ -51,18 +51,18 @@ class ExcerptPayload(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
 
     evidence_id: str = Field(min_length=1)
-    quote: str = Field(min_length=1)
+    quote: str | None = None
 
 
 class ClaimPayload(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
 
     text: str = Field(min_length=1)
-    citations: list[ExcerptPayload] = Field(min_length=1)
+    citations: list[ExcerptPayload | str] = Field(min_length=1)
 
 
 class ClaimsPayload(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(strict=True, hide_input_in_errors=True)
 
     claims: list[ClaimPayload]
 
@@ -71,6 +71,7 @@ class ClaimsPayload(BaseModel):
 class CitedExcerpt:
     evidence: EvidenceBlock
     quote: str
+    precise: bool
 
 
 @dataclass(frozen=True)
@@ -124,6 +125,8 @@ def parse_claims(
     data: dict[str, object], packed_context: PackedContext
 ) -> ValidatedAnswer:
     """Build the public answer from claims with verified source excerpts."""
+    if "claims" not in data:
+        return parse_answer(data, packed_context)
     try:
         payload = ClaimsPayload.model_validate(data)
     except ValidationError as exc:
@@ -138,20 +141,24 @@ def parse_claims(
         claim_ids: set[str] = set()
         excerpts = []
         for citation in claim.citations:
-            evidence_id = citation.evidence_id
+            evidence_id = (
+                citation if isinstance(citation, str) else citation.evidence_id
+            )
             block = evidence.get(evidence_id)
             if block is None:
                 raise AnswerValidationError(f"Unknown evidence ID: {evidence_id!r}")
             if evidence_id in claim_ids:
                 raise AnswerValidationError("A claim repeated an evidence ID.")
-            quote = " ".join(citation.quote.split())
-            if quote not in " ".join(block.chunk.text.split()):
-                raise AnswerValidationError(
-                    "A quote does not appear in its cited evidence."
-                )
+            source = " ".join(block.chunk.text.split())
+            quote = (
+                ""
+                if isinstance(citation, str)
+                else " ".join((citation.quote or "").split())
+            )
+            precise = bool(quote) and quote in source
             claim_ids.add(evidence_id)
             used[evidence_id] = block
-            excerpts.append(CitedExcerpt(block, quote))
+            excerpts.append(CitedExcerpt(block, quote if precise else source, precise))
         claims.append(CitedClaim(claim.text, tuple(excerpts)))
 
     return ValidatedAnswer(
