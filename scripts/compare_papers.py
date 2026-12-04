@@ -7,7 +7,7 @@ from paper_rag.data.storage import storage_paths
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import COMPARISON_CONTEXT_TOKENS, ContextBudget
 from paper_rag.generation.llm_client import LLMClient
-from paper_rag.generation.token_counter import GPTOSSTokenCounter
+from paper_rag.generation.token_counter import PromptTokenCounter
 from paper_rag.pipeline.paper_comparison import compare_papers
 from paper_rag.retrieval.embedder import TextEmbedder
 from paper_rag.retrieval.library_retriever import load_library_retriever
@@ -42,7 +42,7 @@ def main() -> None:
 
     try:
         config = LLMConfig()
-        counter = GPTOSSTokenCounter(config.model)
+        counter = PromptTokenCounter(config.model)
         budget = ContextBudget.for_comparison(
             target_context_tokens=args.context_tokens,
             max_completion_tokens=config.max_completion_tokens,

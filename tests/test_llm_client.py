@@ -83,6 +83,7 @@ def test_config_loads_environment(monkeypatch):
     config = LLMConfig(_env_file=None)
 
     assert config.model == "test-model"
+    assert config.api_mode == "openai"
     assert config.reasoning_effort == "low"
     assert config.max_completion_tokens == 1536
     assert config.api_key.get_secret_value() == "test-secret"
@@ -114,6 +115,7 @@ def test_config_loads_env_file(tmp_path):
         {"api_key": "   "},
         {"base_url": "invalid-url"},
         {"model": ""},
+        {"api_mode": "unknown"},
         {"temperature": -0.1},
         {"temperature": 2.1},
         {"max_completion_tokens": 0},
@@ -194,6 +196,23 @@ def test_omits_optional_reasoning_effort(config, mock_client, messages):
     client.generate_json(messages)
 
     assert "reasoning_effort" not in create.call_args.kwargs
+
+
+def test_mlx_uses_prompted_json_and_its_token_limit(config, mock_client, messages):
+    config = config.model_copy(update={"api_mode": "mlx"})
+    create = mock_client.chat.completions.create
+    create.return_value = make_response()
+
+    result = LLMClient(config, client=mock_client).generate_json(messages)
+
+    assert result.data == {"answer": "Test answer"}
+    create.assert_called_once_with(
+        model=config.model,
+        messages=messages,
+        temperature=config.temperature,
+        stream=False,
+        max_tokens=config.max_completion_tokens,
+    )
 
 
 def test_generate_without_usage(config, mock_client, messages):

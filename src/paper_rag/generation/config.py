@@ -19,6 +19,7 @@ class LLMConfig(BaseSettings):
     api_key: SecretStr
     base_url: AnyHttpUrl
     model: str = Field(min_length=1)
+    api_mode: Literal["openai", "mlx"] = "openai"
 
     temperature: float = Field(default=0.6, ge=0.0, le=2.0)
     max_completion_tokens: int = Field(default=1536, gt=0)

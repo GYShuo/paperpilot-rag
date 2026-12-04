@@ -25,7 +25,7 @@ from paper_rag.generation.llm_client import (
     LLMGenerationError,
     ModelErrorCode,
 )
-from paper_rag.generation.token_counter import GPTOSSTokenCounter
+from paper_rag.generation.token_counter import PromptTokenCounter
 from paper_rag.pipeline.import_worker import run_import_worker
 from paper_rag.pipeline.paper_comparison import compare_papers
 from paper_rag.pipeline.paper_importer import import_paper_pdf
@@ -350,7 +350,7 @@ def create_app(
 
         try:
             config = LLMConfig()
-            counter = GPTOSSTokenCounter(config.model)
+            counter = PromptTokenCounter(config.model)
             if len(selected) == 1:
                 budget = ContextBudget(
                     max_completion_tokens=config.max_completion_tokens

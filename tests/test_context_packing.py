@@ -198,3 +198,19 @@ def test_tokenizer_rejects_unsupported_model(monkeypatch):
         token_counter.GPTOSSTokenCounter("different-model")
 
     get_encoding.assert_not_called()
+
+
+def test_prompt_token_counter_estimates_for_non_gpt_oss(monkeypatch):
+    from paper_rag.generation import token_counter
+
+    encoding = Mock()
+    encoding.encode_ordinary.return_value = [1, 2]
+    get_encoding = Mock(return_value=encoding)
+    monkeypatch.setattr(token_counter.tiktoken, "get_encoding", get_encoding)
+
+    counter = token_counter.PromptTokenCounter(
+        "mlx-community/Qwen3-4B-Instruct-2507-4bit"
+    )
+
+    assert counter.count("研究方法") == 2
+    get_encoding.assert_called_once_with("o200k_base")

@@ -3,7 +3,7 @@ from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import LLMClient
 from paper_rag.generation.prompt_builder import prepare_prompt
-from paper_rag.generation.token_counter import GPTOSSTokenCounter
+from paper_rag.generation.token_counter import PromptTokenCounter
 from paper_rag.retrieval.bm25_retriever import BM25RetrievalResult
 from paper_rag.schemas import ChunkSpan, SentenceTokenChunk
 
@@ -42,7 +42,7 @@ def make_ranked(
 
 def main() -> None:
     config = LLMConfig()
-    counter = GPTOSSTokenCounter(config.model)
+    counter = PromptTokenCounter(config.model)
 
     budget = ContextBudget(
         max_completion_tokens=config.max_completion_tokens,

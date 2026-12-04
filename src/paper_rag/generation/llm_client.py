@@ -102,10 +102,15 @@ class LLMClient:
         if not messages:
             raise ValueError("Messages cannot be empty.")
 
-        extra_parameters = {}
-
-        if self.config.reasoning_effort is not None:
-            extra_parameters["reasoning_effort"] = self.config.reasoning_effort
+        if self.config.api_mode == "mlx":
+            generation_parameters = {"max_tokens": self.config.max_completion_tokens}
+        else:
+            generation_parameters = {
+                "max_completion_tokens": self.config.max_completion_tokens,
+                "response_format": {"type": "json_object"},
+            }
+            if self.config.reasoning_effort is not None:
+                generation_parameters["reasoning_effort"] = self.config.reasoning_effort
 
         start_time = perf_counter()
 
@@ -114,10 +119,8 @@ class LLMClient:
                 model=self.config.model,
                 messages=messages,
                 temperature=self.config.temperature,
-                max_completion_tokens=(self.config.max_completion_tokens),
-                response_format={"type": "json_object"},
                 stream=False,
-                **extra_parameters,
+                **generation_parameters,
             )
 
         except APIError as exc:

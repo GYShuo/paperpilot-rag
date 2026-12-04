@@ -70,7 +70,7 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr("paper_rag.api.main.LLMConfig", lambda: config)
     monkeypatch.setattr("paper_rag.generation.llm_client.OpenAI", lambda **kw: provider)
     monkeypatch.setattr(
-        "paper_rag.api.main.GPTOSSTokenCounter",
+        "paper_rag.api.main.PromptTokenCounter",
         lambda model: SimpleNamespace(count=lambda text: len(text.split())),
     )
 

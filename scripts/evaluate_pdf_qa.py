@@ -133,6 +133,8 @@ def main() -> int:
                 "max_retries",
             }
         )
+        if local_config.api_mode != "openai":
+            config["api_mode"] = local_config.api_mode
         client = TestClient(
             create_app(db_path=LIBRARY_DB, process_imports=False),
             raise_server_exceptions=False,

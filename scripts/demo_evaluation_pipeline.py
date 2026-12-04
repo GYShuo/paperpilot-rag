@@ -9,7 +9,7 @@ from paper_rag.evaluation.ragas_evaluator import create_ragas_evaluator
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import LLMClient
-from paper_rag.generation.token_counter import GPTOSSTokenCounter
+from paper_rag.generation.token_counter import PromptTokenCounter
 from paper_rag.pipeline.rag_pipeline import RAGPipeline, RAGResult
 from paper_rag.retrieval.embedder import DEFAULT_MODEL_NAME, TextEmbedder
 from paper_rag.retrieval.paper_retriever import PaperRetriever, RetrievalMode
@@ -118,7 +118,7 @@ def run_rag(
 ) -> RAGResult:
     """Run the existing RAG pipeline without changing its retrieval strategy."""
 
-    token_counter = GPTOSSTokenCounter(config.model)
+    token_counter = PromptTokenCounter(config.model)
     budget = ContextBudget(
         max_completion_tokens=config.max_completion_tokens,
     )

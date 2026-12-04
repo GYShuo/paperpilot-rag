@@ -11,13 +11,38 @@ uv sync --locked
 cp -n .env.example .env
 ```
 
-在 `.env` 中设置 `LLM_API_KEY`。`LLM_BASE_URL` 和 `LLM_MODEL` 应对应你的 OpenAI 兼容服务，此版本的生成模块使用 GPT-OSS 模型。评测用的 `EVAL_` 配置仅在运行相关批评测时需要。
+在 `.env` 中设置 `LLM_API_KEY`。`LLM_BASE_URL` 和 `LLM_MODEL` 应对应你的生成服务。默认使用 Groq 上的 GPT-OSS，也可以按下节切换。评测用的 `EVAL_` 配置仅在运行相关批评测时需要。
 
 ```sh
 uv run --locked paper-rag
 ```
 
 打开 [论文工作台](http://127.0.0.1:8000)。若默认端口已被占用，可运行 `uv run --locked paper-rag --port 8001`。首次导入可能需要下载嵌入模型，首次提问可能需要下载生成模型的分词器数据。论文和索引会保存在工作目录的 `storage/metadata/` 和 `data/indexes/library/`。
+
+## 试用其他模型
+
+现有 Groq 配置可以直接试用 `openai/gpt-oss-20b`。下面的命令只为这个进程覆盖模型并复用已有论文和索引，仍受服务额度限制。[Groq 免费层限制](https://console.groq.com/docs/rate-limits)
+
+```sh
+LLM_MODEL=openai/gpt-oss-20b uv run --locked paper-rag --port 8001
+```
+
+Apple 芯片 Mac 可以用 MLX LM 在本机运行 Qwen3 4B Instruct。在一个终端启动模型服务，首次需要下载约 2.3 GB 的模型权重。[MLX LM 服务文档](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/SERVER.md) · [Qwen3 4B Instruct 模型](https://huggingface.co/mlx-community/Qwen3-4B-Instruct-2507-4bit)
+
+```sh
+uvx --from mlx-lm mlx_lm.server --host 127.0.0.1 --port 8012 \
+  --model mlx-community/Qwen3-4B-Instruct-2507-4bit
+```
+
+在另一个终端从项目目录启动 PaperPilot。`local` 是客户端占位值。问题和检索到的论文片段通过回环地址发给本机模型。[本机模型工作台](http://127.0.0.1:8001/workspace)
+
+```sh
+LLM_API_MODE=mlx LLM_API_KEY=local LLM_BASE_URL=http://127.0.0.1:8012/v1 \
+  LLM_MODEL=mlx-community/Qwen3-4B-Instruct-2507-4bit LLM_TEMPERATURE=0 \
+  uv run --locked paper-rag --port 8001
+```
+
+MLX 模式由提示词要求模型输出 JSON，PaperPilot 会校验 JSON 和引用摘录。非 GPT-OSS 模型使用本地分词估算上下文预算。
 
 ## 试用中文问答
 

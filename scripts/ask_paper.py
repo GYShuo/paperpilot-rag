@@ -6,7 +6,7 @@ from paper_rag.data.paper_library import PaperLibrary, PaperRecord
 from paper_rag.data.storage import storage_paths
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.llm_client import LLMClient
-from paper_rag.generation.token_counter import GPTOSSTokenCounter
+from paper_rag.generation.token_counter import PromptTokenCounter
 from paper_rag.pipeline.rag_pipeline import RAGPipeline, RAGResult
 from paper_rag.retrieval.embedder import DEFAULT_MODEL_NAME, TextEmbedder
 from paper_rag.retrieval.paper_retriever import PaperRetriever
@@ -92,7 +92,7 @@ def main() -> None:
         parser.error(f"No complete V2 index found at {index_dir}")
 
     config = LLMConfig()
-    counter = GPTOSSTokenCounter(config.model)
+    counter = PromptTokenCounter(config.model)
     embedder = TextEmbedder(model_name=DEFAULT_MODEL_NAME, device=args.device)
     retriever = PaperRetriever.from_store(store, embedder, show_progress_bar=False)
 
