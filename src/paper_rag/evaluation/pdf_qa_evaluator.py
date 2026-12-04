@@ -1,5 +1,6 @@
 import math
 import re
+from collections import Counter
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -11,7 +12,7 @@ from fastapi.testclient import TestClient
 from httpx2 import HTTPError as TestClientHTTPError
 from pydantic import BaseModel, Field
 
-from paper_rag.api.main import AskResponse
+from paper_rag.api.main import QA_ERROR_HEADER, AskResponse
 from paper_rag.data.pdf_parser import parse_paper_pdf
 from paper_rag.generation.query_translation import contains_han
 
@@ -148,10 +149,26 @@ def run_case(
             },
         )
         result["http_status"] = response.status_code
+        if not response.is_success:
+            result["error_code"] = response.headers.get(
+                QA_ERROR_HEADER, f"http_{response.status_code}"
+            )
+            if retry_after := response.headers.get("Retry-After"):
+                result["retry_after"] = retry_after
         response.raise_for_status()
         answer = AskResponse.model_validate(response.json())
-    except (httpx.HTTPError, TestClientHTTPError, ValueError) as exc:
-        result.update(outcome="request_error", error=str(exc).splitlines()[0])
+    except (httpx.HTTPError, TestClientHTTPError) as exc:
+        result.update(
+            outcome="request_error",
+            error=str(exc).splitlines()[0],
+            error_code=result.get("error_code", "transport_error"),
+        )
+    except ValueError as exc:
+        result.update(
+            outcome="request_error",
+            error=str(exc).splitlines()[0],
+            error_code="invalid_api_response",
+        )
     else:
         checks = check_answer(case, papers, answer)
         result.update(
@@ -186,5 +203,12 @@ def summarize(results: list[dict]) -> dict:
         "total": len(results),
         **counts,
         "checks": checks,
+        "request_errors_by_code": dict(
+            Counter(
+                item.get("error_code", "request_error")
+                for item in results
+                if item["outcome"] == "request_error"
+            )
+        ),
         "latency_seconds": latency,
     }

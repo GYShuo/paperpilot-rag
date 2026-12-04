@@ -8,9 +8,9 @@ import numpy as np
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
-from openai import APIConnectionError
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
-from paper_rag.api.main import create_app
+from paper_rag.api.main import QA_ERROR_HEADER, create_app
 from paper_rag.api.web import app as workspace_app
 from paper_rag.generation.config import LLMConfig
 
@@ -184,14 +184,43 @@ def test_comparison_ranks_matching_evidence_from_each_paper_first(workspace):
     encode_query.assert_called_once_with(ENGLISH_QUERY)
 
 
-@pytest.mark.parametrize("failure", ["connection", "invalid translation"])
-def test_chinese_query_model_failure_returns_502(workspace, failure):
+@pytest.mark.parametrize(
+    ("failure", "status", "code", "retry_after"),
+    [
+        ("connection", 502, "model_unavailable", None),
+        ("timeout", 504, "model_timeout", None),
+        ("rate limit", 429, "model_rate_limited", "15"),
+        ("invalid retry header", 429, "model_rate_limited", None),
+        ("request rejected", 502, "model_request_rejected", None),
+        ("invalid translation", 502, "model_invalid_response", None),
+        ("truncated", 502, "model_response_truncated", None),
+    ],
+)
+def test_chinese_query_distinguishes_model_failures(
+    workspace, failure, status, code, retry_after
+):
     client, encode_query, complete = workspace
     paper_id, _ = upload_pdf(client, "Paper", FIRST_EVIDENCE)
+    request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
     if failure == "connection":
-        complete.side_effect = APIConnectionError(
-            request=httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        complete.side_effect = APIConnectionError(request=request)
+    elif failure == "timeout":
+        complete.side_effect = APITimeoutError(request=request)
+    elif failure in {"rate limit", "invalid retry header", "request rejected"}:
+        headers = {"Retry-After": "15" if failure == "rate limit" else "later"}
+        complete.side_effect = APIStatusError(
+            "private upstream detail",
+            response=httpx.Response(
+                400 if failure == "request rejected" else 429,
+                headers=headers,
+                request=request,
+            ),
+            body=None,
         )
+    elif failure == "truncated":
+        reply = model_response(query=ENGLISH_QUERY)
+        reply.choices[0].finish_reason = "length"
+        complete.return_value = reply
     else:
         complete.return_value = model_response(query="  ")
 
@@ -199,8 +228,11 @@ def test_chinese_query_model_failure_returns_502(workspace, failure):
         "/ask", json={"question": CHINESE_QUESTION, "paper_ids": [paper_id]}
     )
 
-    assert response.status_code == 502
-    assert response.json() == {"detail": "模型服务调用失败，请稍后重试。"}
+    assert response.status_code == status
+    assert response.headers[QA_ERROR_HEADER] == code
+    assert response.headers.get("Retry-After") == retry_after
+    assert isinstance(response.json()["detail"], str)
+    assert "private upstream detail" not in response.text
     complete.assert_called_once()
     encode_query.assert_not_called()
 

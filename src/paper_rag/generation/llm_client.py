@@ -1,16 +1,59 @@
 import json
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 
-from openai import APIError, OpenAI
+from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
 from paper_rag.generation.config import LLMConfig
 
+ModelErrorCode = Literal[
+    "model_timeout",
+    "model_rate_limited",
+    "model_unavailable",
+    "model_request_rejected",
+    "model_invalid_response",
+    "model_response_truncated",
+]
+
 
 class LLMGenerationError(RuntimeError):
     """Raised when an LLM request or response is invalid."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: ModelErrorCode = "model_invalid_response",
+        retry_after: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retry_after = retry_after
+
+    @classmethod
+    def from_api_error(cls, exc: APIError) -> "LLMGenerationError":
+        message = f"LLM API request failed: {type(exc).__name__}"
+        if isinstance(exc, APITimeoutError):
+            return cls(message, code="model_timeout")
+        if isinstance(exc, APIConnectionError):
+            return cls(message, code="model_unavailable")
+        if isinstance(exc, APIStatusError):
+            status = exc.status_code
+            message += f" (HTTP {status})"
+            if status == 429:
+                return cls(
+                    message,
+                    code="model_rate_limited",
+                    retry_after=exc.response.headers.get("Retry-After"),
+                )
+            if status in (408, 504):
+                return cls(message, code="model_timeout")
+            if status >= 500:
+                return cls(message, code="model_unavailable")
+            return cls(message, code="model_request_rejected")
+        return cls(message)
 
 
 @dataclass(frozen=True)
@@ -78,15 +121,7 @@ class LLMClient:
             )
 
         except APIError as exc:
-            error_name = type(exc).__name__
-            status_code = getattr(exc, "status_code", None)
-
-            message = f"LLM API request failed: {error_name}"
-
-            if status_code is not None:
-                message += f" (HTTP {status_code})"
-
-            raise LLMGenerationError(message) from None
+            raise LLMGenerationError.from_api_error(exc) from None
 
         latency = perf_counter() - start_time
 
@@ -97,7 +132,12 @@ class LLMClient:
 
         if choice.finish_reason != "stop":
             raise LLMGenerationError(
-                f"LLM generation ended with finish_reason={choice.finish_reason!r}."
+                f"LLM generation ended with finish_reason={choice.finish_reason!r}.",
+                code=(
+                    "model_response_truncated"
+                    if choice.finish_reason == "length"
+                    else "model_invalid_response"
+                ),
             )
 
         content = choice.message.content

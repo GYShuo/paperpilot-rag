@@ -1,3 +1,5 @@
+from datetime import UTC
+from email.utils import format_datetime, parsedate_to_datetime
 from functools import cache
 from hashlib import file_digest
 from pathlib import Path
@@ -14,7 +16,11 @@ from paper_rag.data.pdf_parser import PaperPDFError
 from paper_rag.generation.answer_parser import AnswerValidationError
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
-from paper_rag.generation.llm_client import LLMClient, LLMGenerationError
+from paper_rag.generation.llm_client import (
+    LLMClient,
+    LLMGenerationError,
+    ModelErrorCode,
+)
 from paper_rag.generation.token_counter import GPTOSSTokenCounter
 from paper_rag.pipeline.paper_comparison import compare_papers
 from paper_rag.pipeline.paper_importer import import_paper_pdf
@@ -23,6 +29,41 @@ from paper_rag.retrieval.embedder import TextEmbedder
 from paper_rag.retrieval.library_retriever import load_library_retriever
 from paper_rag.retrieval.paper_retriever import PaperRetriever
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
+
+QA_ERROR_HEADER = "X-PaperPilot-Error"
+MODEL_ERRORS: dict[ModelErrorCode, tuple[int, str]] = {
+    "model_timeout": (504, "模型服务响应超时，请稍后重试。"),
+    "model_rate_limited": (429, "模型服务达到请求限额，请稍后重试。"),
+    "model_unavailable": (502, "模型服务调用失败，请稍后重试。"),
+    "model_request_rejected": (502, "模型服务拒绝了请求，请检查模型配置。"),
+    "model_invalid_response": (502, "模型返回了无法处理的结果，请重试。"),
+    "model_response_truncated": (502, "模型输出未完成，请缩小问题后重试。"),
+}
+
+
+def valid_retry_after(value: str | None) -> str | None:
+    if value is None or not value.isascii() or not value.isprintable():
+        return None
+    value = value.strip()
+    if value.isdecimal():
+        return value if len(value) <= 10 else None
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return format_datetime(date.astimezone(UTC), usegmt=True)
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def model_error_response(error: LLMGenerationError) -> HTTPException:
+    status, detail = MODEL_ERRORS[error.code]
+    headers = {QA_ERROR_HEADER: error.code}
+    if error.code == "model_rate_limited" and (
+        retry_after := valid_retry_after(error.retry_after)
+    ):
+        headers["Retry-After"] = retry_after
+    return HTTPException(status_code=status, detail=detail, headers=headers)
 
 
 class PaperResponse(BaseModel):
@@ -236,12 +277,12 @@ def create_app(
                         top_k=max(12, len(paper_ids)),
                     )
             except LLMGenerationError as exc:
-                raise HTTPException(
-                    status_code=502, detail="模型服务调用失败，请稍后重试。"
-                ) from exc
+                raise model_error_response(exc) from exc
             except AnswerValidationError as exc:
                 raise HTTPException(
-                    status_code=502, detail="模型回答或引用校验失败，请重试。"
+                    status_code=502,
+                    detail="模型回答或引用校验失败，请重试。",
+                    headers={QA_ERROR_HEADER: "answer_validation_failed"},
                 ) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -1,10 +1,10 @@
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
+from paper_rag.retrieval.hybrid_retriever import HybridRetrievalResult, RankedChunkLike
 from paper_rag.schemas import SentenceTokenChunk
 
-COMPARISON_CONTEXT_TOKENS = 3072
+COMPARISON_CONTEXT_TOKENS = 3840
 
 
 @dataclass(frozen=True)
@@ -36,7 +36,7 @@ class ContextBudget:
     ) -> "ContextBudget":
         return cls(
             target_context_tokens=target_context_tokens,
-            request_token_limit=5120,
+            request_token_limit=5888,
             max_completion_tokens=max_completion_tokens,
         )
 
@@ -81,6 +81,20 @@ class PackedContext:
     @property
     def citation_map(self) -> dict[str, EvidenceBlock]:
         return {block.evidence_id: block for block in self.selected}
+
+
+def prioritize_lexical_match(
+    ranked: tuple[RankedChunkLike, ...],
+) -> tuple[RankedChunkLike, ...]:
+    """Reserve the second position for the strongest BM25 match in a Hybrid ranking."""
+    for index, hit in enumerate(ranked[2:], start=2):
+        if isinstance(hit, HybridRetrievalResult) and hit.bm25_rank == 1:
+            promoted = (hit, *ranked[1:index])
+            adjusted = tuple(
+                replace(item, rank=rank) for rank, item in enumerate(promoted, start=2)
+            )
+            return (ranked[0], *adjusted, *ranked[index + 1 :])
+    return ranked
 
 
 def pack_context(

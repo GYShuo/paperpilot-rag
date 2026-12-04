@@ -8,7 +8,8 @@ from paper_rag.generation.answer_parser import AnswerValidationError
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import GenerationResult, LLMGenerationError
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
-from paper_rag.retrieval.bm25_retriever import BM25Retriever
+from paper_rag.retrieval.bm25_retriever import BM25RetrievalResult, BM25Retriever
+from paper_rag.retrieval.hybrid_retriever import HybridRetriever
 from paper_rag.retrieval.paper_retriever import PaperRetriever
 from paper_rag.schemas import EmbeddingWindow, SentenceTokenChunk
 
@@ -290,6 +291,43 @@ def test_pipeline_integrates_all_retrieval_modes(
     llm_client.generate_json.assert_called_once_with(
         result.prepared_prompt.messages,
     )
+
+
+@pytest.mark.parametrize(
+    ("split", "expected"),
+    [("library", ["c0", "c5"]), ("validation", ["c0", "c1"])],
+)
+def test_hybrid_context_keeps_the_top_lexical_match_for_uploaded_pdfs(
+    llm_client, split, expected
+):
+    chunks = [
+        make_chunk(f"c{index}", "p1", f"Passage {index}").model_copy(
+            update={"split": split}
+        )
+        for index in range(6)
+    ]
+    dense = [
+        BM25RetrievalResult(rank, 1.0, chunk)
+        for rank, chunk in enumerate(chunks, start=1)
+    ]
+    lexical = [
+        BM25RetrievalResult(rank, 1.0, chunks[index])
+        for rank, index in enumerate((5, 0, 1), start=1)
+    ]
+    ranked = tuple(HybridRetriever().fuse(dense, lexical))
+    assert [hit.chunk.chunk_id for hit in ranked[:3]] == ["c0", "c1", "c5"]
+    retriever = Mock(split=split)
+    retriever.retrieve.return_value = ranked
+    pipeline = RAGPipeline(
+        retriever, llm_client, count_words, ContextBudget(target_context_tokens=10)
+    )
+
+    result = pipeline.answer("p1", "What was reported?")
+
+    packed = result.prepared_prompt.packed_context
+    assert [block.chunk.chunk_id for block in packed.selected] == expected
+    assert [block.evidence_id for block in packed.selected] == ["E1", "E2"]
+    assert packed.token_count <= packed.budget
 
 
 def test_pipeline_accepts_valid_abstention(

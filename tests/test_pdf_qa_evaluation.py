@@ -5,6 +5,7 @@ import pytest
 from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 
+from paper_rag.api.main import QA_ERROR_HEADER
 from paper_rag.evaluation.pdf_qa_evaluator import (
     Suite,
     run_case,
@@ -85,7 +86,10 @@ def test_provider_errors_do_not_count_as_incorrect_abstentions(suite):
                 200,
                 json={"answerable": False, "answer": "unanswerable", "citations": []},
             ),
-            httpx.Response(502),
+            httpx.Response(
+                429,
+                headers={QA_ERROR_HEADER: "model_rate_limited", "Retry-After": "15"},
+            ),
         ]
     )
     with httpx.Client(
@@ -99,6 +103,8 @@ def test_provider_errors_do_not_count_as_incorrect_abstentions(suite):
     assert summary["pass"] == summary["request_error"] == 1
     assert summary["check_failed"] == 0
     assert summary["checks"]["answerability"] == {"passed": 1, "total": 1}
+    assert summary["request_errors_by_code"] == {"model_rate_limited": 1}
+    assert results[1]["retry_after"] == "15"
 
 
 def test_in_process_server_error_is_recorded(suite):
@@ -113,4 +119,5 @@ def test_in_process_server_error_is_recorded(suite):
 
     assert result["outcome"] == "request_error"
     assert result["http_status"] == 502
+    assert result["error_code"] == "http_502"
     assert "checks" not in result

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from time import perf_counter
 
 from paper_rag.generation.answer_parser import ValidatedAnswer, parse_answer
-from paper_rag.generation.context_packer import ContextBudget
+from paper_rag.generation.context_packer import ContextBudget, prioritize_lexical_match
 from paper_rag.generation.llm_client import GenerationResult, LLMClient
 from paper_rag.generation.prompt_builder import PreparedPrompt, prepare_prompt
 from paper_rag.generation.query_translation import english_retrieval_query
@@ -102,6 +102,8 @@ class RAGPipeline:
 
         preparation_start = perf_counter()
 
+        if self.retriever.split == "library":
+            ranked_results = prioritize_lexical_match(ranked_results)
         prepared = prepare_prompt(
             question=question,
             ranked_results=ranked_results,
