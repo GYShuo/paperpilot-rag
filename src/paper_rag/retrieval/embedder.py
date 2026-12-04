@@ -1,7 +1,6 @@
 from threading import Lock
 
 import numpy as np
-from sentence_transformers import SentenceTransformer
 
 from paper_rag.schemas import EmbeddingWindow
 
@@ -16,6 +15,8 @@ class TextEmbedder:
         model_name: str = DEFAULT_MODEL_NAME,
         device: str = "cpu",
     ):
+        from sentence_transformers import SentenceTransformer
+
         self.model_name = model_name
         self._query_lock = Lock()
         self.model = SentenceTransformer(
