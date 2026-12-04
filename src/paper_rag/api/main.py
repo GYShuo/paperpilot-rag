@@ -4,9 +4,11 @@ from datetime import UTC
 from email.utils import format_datetime, parsedate_to_datetime
 from functools import cache
 from hashlib import file_digest
+from ipaddress import ip_address
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import perf_counter
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
@@ -126,12 +128,27 @@ class MissingPaperResponse(BaseModel):
     title: str
 
 
+class ModelInfo(BaseModel):
+    name: str
+    connection: Literal["loopback", "remote"]
+
+
 class AskResponse(BaseModel):
     answerable: bool
     answer: str
     citations: list[CitationResponse]
     claims: list[ClaimResponse] | None = None
     missing_papers: list[MissingPaperResponse] = Field(default_factory=list)
+    model: ModelInfo | None = None
+
+
+def model_info(config: LLMConfig) -> ModelInfo:
+    host = (config.base_url.host or "").strip("[]")
+    try:
+        loopback = ip_address(host).is_loopback
+    except ValueError:
+        loopback = host.rstrip(".").casefold() == "localhost"
+    return ModelInfo(name=config.model, connection="loopback" if loopback else "remote")
 
 
 def paper_response(record: PaperRecord) -> PaperResponse:
@@ -214,6 +231,15 @@ def create_app(
                 )
             selected.append(record)
         return selected
+
+    @app.get("/model")
+    def get_model(response: Response) -> ModelInfo:
+        try:
+            config = LLMConfig()
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail="问答模型配置不可用。") from exc
+        response.headers["Cache-Control"] = "no-store"
+        return model_info(config)
 
     def get_import_job(paper_id: str) -> ImportJob:
         job = jobs.get(paper_id)
@@ -453,6 +479,7 @@ def create_app(
             answerable=answer.answerable,
             answer=answer.answer,
             citations=citations,
+            model=model_info(config),
             claims=[
                 ClaimResponse(
                     text=claim.text,

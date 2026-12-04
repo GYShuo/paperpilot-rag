@@ -12,6 +12,7 @@ import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 from openai import APIConnectionError, APIStatusError, APITimeoutError
+from pydantic import AnyHttpUrl
 
 from paper_rag.api import main as api
 from paper_rag.api.main import QA_ERROR_HEADER, create_app
@@ -140,6 +141,7 @@ def test_question_language_and_pdf_citations(workspace, question, claims, eviden
         response.headers["Server-Timing"],
     )
     result = response.json()
+    assert result["model"] == {"name": "openai/gpt-oss-120b", "connection": "remote"}
     assert result["answer"] == ("\n".join(claims) or "unanswerable")
     assert result["claims"] == [
         {
@@ -301,6 +303,30 @@ def test_serves_the_chinese_workspace():
     assert 'data-question="所选论文的用户实验各有多少名参与者？"' in response.text
     assert image.status_code == 200
     assert image.headers["content-type"] == "image/webp"
+
+
+@pytest.mark.parametrize(
+    ("url", "connection"),
+    [
+        ("http://127.0.0.1:8012/v1", "loopback"),
+        ("http://[::1]:8012/v1", "loopback"),
+        ("http://localhost:8012/v1", "loopback"),
+        ("https://example.invalid/v1", "remote"),
+    ],
+)
+def test_model_status_reports_only_model_and_connection(
+    workspace, monkeypatch, url, connection
+):
+    client, _, complete = workspace
+    config = api.LLMConfig().model_copy(update={"base_url": AnyHttpUrl(url)})
+    monkeypatch.setattr(api, "LLMConfig", lambda: config)
+
+    response = client.get("/model")
+
+    assert response.status_code == 200
+    assert response.json() == {"name": config.model, "connection": connection}
+    assert response.headers["Cache-Control"] == "no-store"
+    complete.assert_not_called()
 
 
 def wait_for_job(client, paper_id, status, attempts=1):

@@ -92,8 +92,12 @@
   .paper-actions a { padding: 4px; }
   .archive-toggle { color: var(--muted); font-size: 13px; }
   .room { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
-  .room-head { padding: 12px 24px; border-bottom: 1px solid var(--line); }
+  .room-head {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px;
+    padding: 12px 24px; border-bottom: 1px solid var(--line);
+  }
   .room-head h2 { font-size: 16px; }
+  .model-status { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   .mobile { display: none; }
   .thread { min-height: 0; flex: 1; overflow: auto; padding: 20px clamp(14px, 5vw, 56px); }
   .welcome {
@@ -182,7 +186,10 @@
   </aside>
 
   <main class="room">
-    <div class="room-head"><h2>论文问答</h2></div>
+    <div class="room-head">
+      <h2>论文问答</h2>
+      <p id="model-status" class="model-status" role="status" hidden></p>
+    </div>
     <section class="thread" id="thread" aria-label="问答记录">
       <div class="welcome" id="welcome">
         <img id="art" src="/workspace/art.webp" width="784" height="520" alt="">
@@ -266,6 +273,31 @@
     }
     if (data === null) throw new Error("服务返回了无法读取的数据");
     return data;
+  }
+
+  function describeModel(model) {
+    const name = model.name.split(/[\\/]/).filter(Boolean).at(-1) || model.name;
+    const connection = model.connection === "loopback" ? "本机连接" : "远程连接";
+    return `${connection} · ${name}`;
+  }
+
+  function showModel(model) {
+    const status = get("model-status");
+    const label = describeModel(model);
+    status.textContent = label;
+    status.hidden = false;
+    document.title = `PaperPilot · ${label}`;
+  }
+
+  async function refreshModel() {
+    try {
+      showModel(await request("/model"));
+    } catch {
+      const status = get("model-status");
+      status.textContent = "无法读取模型配置";
+      status.hidden = false;
+      document.title = "PaperPilot · 论文问答";
+    }
   }
 
   function syncSelection() {
@@ -655,6 +687,11 @@
         body: JSON.stringify({ question, paper_ids: paperIds }),
       });
       showAnswer(item, body, result);
+      if (result.model) {
+        const name = element("p", describeModel(result.model), "question-papers");
+        item.append(name);
+        showModel(result.model);
+      }
     } catch (error) {
       body.textContent = `提问失败。${error.message}`;
       body.classList.add("error");
@@ -669,6 +706,7 @@
   const hideArt = () => { art.hidden = true; };
   art.addEventListener("error", hideArt);
   if (art.complete && !art.naturalWidth) hideArt();
+  void refreshModel();
   void refreshPapers();
   void refreshImports();
 </script>
