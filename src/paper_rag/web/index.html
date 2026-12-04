@@ -270,7 +270,9 @@
 
   function syncSelection() {
     const count = state.selected.size;
-    const displayedCount = state.displayedPapers.filter((paper) => state.selected.has(paper.paper_id)).length;
+    const displayedCount = state.displayedPapers.filter(
+      (paper) => state.selected.has(paper.paper_id),
+    ).length;
     const hidden = count - displayedCount;
     get("count").value = hidden ? `已选 ${count} 篇（${hidden} 篇未显示）` : `已选 ${count} 篇`;
     get("scope").textContent = count ? `检索范围 · ${count} 篇论文` : "请先勾选论文";
@@ -476,7 +478,10 @@
           problems.push(`${file.name} · ${error.message}`);
         }
       }
-      if (submitted) get("filter").value = "";
+      if (submitted && get("filter").value) {
+        get("filter").value = "";
+        renderPapers();
+      }
       const summary = submitted ? `已提交 ${submitted} 篇论文。` : "";
       uploadNote([summary, ...problems].filter(Boolean).join(" "), problems.length > 0);
       await refreshImports();
@@ -638,7 +643,9 @@
     syncSelection();
     if (compact.matches) showLibrary(false);
     const { item: questionItem } = message("你", question, "user");
-    const titles = state.papers.filter((paper) => paperIds.includes(paper.paper_id)).map((paper) => paper.title);
+    const titles = state.papers
+      .filter((paper) => paperIds.includes(paper.paper_id))
+      .map((paper) => paper.title);
     questionItem.append(element("p", `检索范围 · ${titles.join("、")}`, "question-papers"));
     const { item, body } = message("PaperPilot", `正在检索 ${paperIds.length} 篇论文…`, "assistant");
     try {
