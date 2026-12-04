@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Any
 
-from openai import APIError, OpenAI
+from openai import APIError, APIStatusError, OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
 from paper_rag.generation.config import LLMConfig
@@ -11,6 +11,17 @@ from paper_rag.generation.config import LLMConfig
 
 class LLMGenerationError(RuntimeError):
     """Raised when an LLM request or response is invalid."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        upstream_status: int | None = None,
+        retry_after: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.upstream_status = upstream_status
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -79,14 +90,21 @@ class LLMClient:
 
         except APIError as exc:
             error_name = type(exc).__name__
-            status_code = getattr(exc, "status_code", None)
+            status_code = None
+            retry_after = None
+            if isinstance(exc, APIStatusError):
+                status_code = exc.status_code
+                if status_code == 429:
+                    retry_after = exc.response.headers.get("Retry-After")
 
             message = f"LLM API request failed: {error_name}"
 
             if status_code is not None:
                 message += f" (HTTP {status_code})"
 
-            raise LLMGenerationError(message) from None
+            raise LLMGenerationError(
+                message, upstream_status=status_code, retry_after=retry_after
+            ) from None
 
         latency = perf_counter() - start_time
 

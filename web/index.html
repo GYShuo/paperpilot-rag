@@ -218,6 +218,9 @@
     const response = await fetch(path, options);
     const data = await response.json().catch(() => null);
     if (!response.ok) {
+      if (response.status === 429 && path === "/ask") {
+        throw new Error("问答服务已达到模型请求限额。请稍后再试，或检查模型服务商的配额。");
+      }
       const detail = data?.detail;
       const message = Array.isArray(detail)
         ? detail.map((item) => item.msg).filter(Boolean).join("，")

@@ -1,3 +1,5 @@
+from datetime import UTC
+from email.utils import format_datetime, parsedate_to_datetime
 from functools import cache
 from hashlib import file_digest
 from pathlib import Path
@@ -15,7 +17,7 @@ from paper_rag.data.pdf_parser import PaperPDFError
 from paper_rag.generation.answer_parser import AnswerValidationError
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
-from paper_rag.generation.llm_client import LLMClient
+from paper_rag.generation.llm_client import LLMClient, LLMGenerationError
 from paper_rag.generation.token_counter import GPTOSSTokenCounter
 from paper_rag.pipeline.paper_comparison import compare_papers
 from paper_rag.pipeline.paper_importer import import_paper_pdf
@@ -59,6 +61,23 @@ class AskResponse(BaseModel):
     answerable: bool
     answer: str
     citations: list[CitationResponse]
+
+
+def retry_after_headers(value: str | None) -> dict[str, str] | None:
+    """Forward only valid delay seconds or an HTTP date."""
+    if value is None or not value.isascii() or not value.isprintable():
+        return None
+    value = value.strip()
+    if value.isdecimal():
+        return {"Retry-After": value} if len(value) <= 10 else None
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            return None
+        # Normalize parsed dates instead of forwarding arbitrary upstream text.
+        return {"Retry-After": format_datetime(date.astimezone(UTC), usegmt=True)}
+    except (ValueError, OverflowError):
+        return None
 
 
 def paper_response(record: PaperRecord) -> PaperResponse:
@@ -231,6 +250,17 @@ def create_app(
                         budget=budget,
                         top_k=max(12, len(paper_ids)),
                     )
+            except LLMGenerationError as exc:
+                if exc.upstream_status == 429:
+                    raise HTTPException(
+                        status_code=429,
+                        detail="The answer provider's request limit was reached. "
+                        "Try again later or check the provider's quota.",
+                        headers=retry_after_headers(exc.retry_after),
+                    ) from exc
+                raise HTTPException(
+                    status_code=502, detail="LLM request or response failed."
+                ) from exc
             except (APIError, AnswerValidationError) as exc:
                 raise HTTPException(
                     status_code=502, detail="LLM request or answer validation failed."
