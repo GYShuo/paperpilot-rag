@@ -113,6 +113,7 @@
   .message.user { justify-self: end; max-width: 90%; background: var(--soft); }
   .message h3 { margin: 0 0 6px; color: var(--muted); font-size: 12px; }
   .message-body, .message p { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .question-papers { margin-top: 6px; font-size: 12px; color: var(--muted); }
   .answer-claim + .answer-claim { margin-top: 12px; }
   .claim-quote {
     margin: 5px 0 0; padding: 4px 10px; border-left: 2px solid var(--line);
@@ -216,7 +217,7 @@
   const get = (id) => document.getElementById(id);
   const selectionLimit = 8;
   const state = {
-    papers: [], selected: new Set(), loaded: false,
+    papers: [], displayedPapers: [], selected: new Set(), loaded: false,
     listError: "", uploading: false, asking: false,
     activeImports: new Set(), selectAfterImport: new Set(),
   };
@@ -269,9 +270,12 @@
 
   function syncSelection() {
     const count = state.selected.size;
-    get("count").value = `已选 ${count} 篇`;
+    const displayedCount = state.displayedPapers.filter((paper) => state.selected.has(paper.paper_id)).length;
+    const hidden = count - displayedCount;
+    get("count").value = hidden ? `已选 ${count} 篇（${hidden} 篇未显示）` : `已选 ${count} 篇`;
     get("scope").textContent = count ? `检索范围 · ${count} 篇论文` : "请先勾选论文";
-    get("select").disabled = count >= selectionLimit || !state.papers.some(
+    get("select").textContent = get("filter").value.trim() ? "选择筛选结果" : "批量选择";
+    get("select").disabled = count >= selectionLimit || !state.displayedPapers.some(
       (paper) => paper.status === "ready" && !state.selected.has(paper.paper_id),
     );
     get("clear").disabled = count === 0;
@@ -294,6 +298,7 @@
       (paper) => paper.status !== "archived" || get("show-archived").checked,
     );
     const papers = visible.filter((paper) => matchesPaperTitle(paper.title, query));
+    state.displayedPapers = papers;
     list.replaceChildren();
     if (state.listError) {
       list.append(element("p", state.listError, "feedback error"));
@@ -580,7 +585,7 @@
   get("filter").addEventListener("input", renderPapers);
   get("show-archived").addEventListener("change", renderPapers);
   get("select").addEventListener("click", () => {
-    for (const paper of state.papers) {
+    for (const paper of state.displayedPapers) {
       if (state.selected.size >= selectionLimit) break;
       if (paper.status === "ready") state.selected.add(paper.paper_id);
     }
@@ -632,7 +637,9 @@
     questionInput.value = "";
     syncSelection();
     if (compact.matches) showLibrary(false);
-    message("你", question, "user");
+    const { item: questionItem } = message("你", question, "user");
+    const titles = state.papers.filter((paper) => paperIds.includes(paper.paper_id)).map((paper) => paper.title);
+    questionItem.append(element("p", `检索范围 · ${titles.join("、")}`, "question-papers"));
     const { item, body } = message("PaperPilot", `正在检索 ${paperIds.length} 篇论文…`, "assistant");
     try {
       const result = await request("/ask", {
