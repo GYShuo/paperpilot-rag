@@ -1,44 +1,39 @@
 # PaperPilot-RAG
 
-A research paper question answering system based on
-Retrieval-Augmented Generation (RAG).
+PaperPilot 是一个在本地运行的论文阅读工作台。导入具有文本层的英文 PDF 后，可以用中文或英文对单篇论文提问、对比多篇论文，并从引用跳回原文页。
 
-## Overview
+## 快速启动
 
-PaperPilot-RAG aims to build an intelligent academic
-assistant that can understand research papers, retrieve
-relevant evidence, answer questions, and compare multiple
-research papers with evidence citations.
+在项目根目录运行以下命令。项目使用 Python 3.11 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。
 
-## Core Features
+```sh
+uv sync --locked
+cp -n .env.example .env
+```
 
-- Academic paper ingestion
-- PDF parsing and document chunking
-- Dense retrieval
-- BM25 sparse retrieval
-- Hybrid search
-- Reranking
-- Evidence-grounded generation
-- Multi-paper question answering
-- Retrieval and answer evaluation
+在 `.env` 中设置 `LLM_API_KEY`。`LLM_BASE_URL` 和 `LLM_MODEL` 应对应你的 OpenAI 兼容服务，此版本的生成模块使用 GPT-OSS 模型。评测用的 `EVAL_` 配置仅在运行相关批评测时需要。
 
-## Tech Stack
+```sh
+uv run --locked paper-rag
+```
 
-- Python 3.11
-- PyTorch
-- BGE-M3
-- FAISS
-- BM25
-- FastAPI
-- Streamlit
-- LangGraph
-- RAGAS
-- Pytest
+打开 [论文工作台](http://127.0.0.1:8000)。若默认端口已被占用，可运行 `uv run --locked paper-rag --port 8001`。首次导入可能需要下载嵌入模型，首次提问可能需要下载生成模型的分词器数据。论文和索引会保存在工作目录的 `storage/metadata/` 和 `data/indexes/library/`。
 
-## Dataset
+## 试用中文问答
 
-QASPER: A Dataset for Question Answering on Research Papers.
+1. 上传 `paper_pdf/` 中的两篇示例论文。先选中 *Can't Nobody Stop Me!*，问「这项实验有多少名参与者？男性和女性分别多少人？」可以检查第 6 页是否支持答案。
+2. 同时选中两篇论文，问「两篇论文的用户实验各有多少名参与者？请分别给出男女比例。」预期两篇各有 28 人，比例分别为 14:14 和 19:9，来源分别为第 6 页和第 7 页。
+3. 仅选择第一篇，问「论文明确给出了原始参与者轨迹日志的 SHA-256 校验和吗？只有明确给出时才回答。」工作台应显示证据不足。
 
-## Project Status
+中文或中英混合问题会先转换成英文查询，以复用现有的英文论文索引。回答默认使用简体中文，引用保留原文与页码。纯英文问题使用英文回答。跨篇对比会在每篇论文内分别做混合检索，按篇交替挑选排名靠前的证据。中文提问会多一次模型调用。问答时，问题和检索到的证据片段会发送给配置的模型服务。
 
-Week 1 - Project Initialization and Data Processing.
+当前验收范围为具有文本层的英文论文。扫描版 PDF 需要先做 OCR，表格、图像、复杂版式和非英文论文的抽取与检索质量尚待评测。若问答提示模型服务调用失败，可检查 `.env` 配置和模型服务状态。若界面提示证据不足，可尝试缩小问题或核对所选论文。
+
+## 开发验证
+
+```sh
+uv run --locked ruff check .
+uv run --locked pytest -q
+```
+
+测试用临时 PDF 和模拟模型覆盖论文入库、中文单篇问答、跨篇对比、证据不足和 PDF 回链，可以在无模型密钥的环境运行。检索评测和批量问答评测使用 QASPER，实验结果和复现说明见 [检索优化报告](docs/Day7_Retrieval_Optimization_Report.md)。

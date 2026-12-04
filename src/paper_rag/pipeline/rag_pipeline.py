@@ -6,6 +6,7 @@ from paper_rag.generation.answer_parser import ValidatedAnswer, parse_answer
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import GenerationResult, LLMClient
 from paper_rag.generation.prompt_builder import PreparedPrompt, prepare_prompt
+from paper_rag.generation.query_translation import english_retrieval_query
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.retrieval.paper_retriever import PaperRetriever, RetrievalMode
 
@@ -90,9 +91,10 @@ class RAGPipeline:
 
         retrieval_start = perf_counter()
 
+        query = english_retrieval_query(question, self.llm_client)
         ranked_results = self.retriever.retrieve(
             paper_id=paper_id,
-            question=question,
+            question=query,
             mode=mode,
         )
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from paper_rag.data.paper_library import PaperLibrary
 from paper_rag.generation.config import LLMConfig
-from paper_rag.generation.context_packer import ContextBudget
+from paper_rag.generation.context_packer import COMPARISON_CONTEXT_TOKENS, ContextBudget
 from paper_rag.generation.llm_client import LLMClient
 from paper_rag.generation.token_counter import GPTOSSTokenCounter
 from paper_rag.pipeline.paper_comparison import compare_papers
@@ -22,7 +22,7 @@ def main() -> None:
     parser.add_argument("--db", type=Path, default=DEFAULT_DATABASE_PATH)
     parser.add_argument("--question", required=True)
     parser.add_argument("--top-k", type=int, default=12)
-    parser.add_argument("--context-tokens", type=int, default=2048)
+    parser.add_argument("--context-tokens", type=int, default=COMPARISON_CONTEXT_TOKENS)
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
 
@@ -42,7 +42,7 @@ def main() -> None:
     try:
         config = LLMConfig()
         counter = GPTOSSTokenCounter(config.model)
-        budget = ContextBudget(
+        budget = ContextBudget.for_comparison(
             target_context_tokens=args.context_tokens,
             max_completion_tokens=config.max_completion_tokens,
         )

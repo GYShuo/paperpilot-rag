@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.schemas import SentenceTokenChunk
 
+COMPARISON_CONTEXT_TOKENS = 3072
+
 
 @dataclass(frozen=True)
 class ContextBudget:
@@ -25,6 +27,18 @@ class ContextBudget:
 
         if self.effective_context_tokens <= 0:
             raise ValueError("No token budget remains for context.")
+
+    @classmethod
+    def for_comparison(
+        cls,
+        max_completion_tokens: int,
+        target_context_tokens: int = COMPARISON_CONTEXT_TOKENS,
+    ) -> "ContextBudget":
+        return cls(
+            target_context_tokens=target_context_tokens,
+            request_token_limit=5120,
+            max_completion_tokens=max_completion_tokens,
+        )
 
     @property
     def effective_context_tokens(self) -> int:

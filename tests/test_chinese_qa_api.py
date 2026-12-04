@@ -1,0 +1,217 @@
+import json
+import re
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import httpx
+import numpy as np
+import pymupdf
+import pytest
+from fastapi.testclient import TestClient
+from openai import APIConnectionError
+
+from paper_rag.api.main import create_app
+from paper_rag.api.web import app as workspace_app
+from paper_rag.generation.config import LLMConfig
+
+ENGLISH_QUERY = "How many participants were in each study?"
+CHINESE_QUESTION = "每篇研究各有多少名參與者？"
+FIRST_EVIDENCE = "The study enrolled 28 participants."
+SECOND_EVIDENCE = "The study enrolled 16 participants."
+
+
+class FixtureTokenizer:
+    is_fast = True
+
+    def num_special_tokens_to_add(self, pair=False):
+        return 2
+
+    def __call__(self, text, *, add_special_tokens, **kwargs):
+        offsets = [word.span() for word in re.finditer(r"\S+", text)]
+        ids = list(range(1, len(offsets) + 1))
+        return {
+            "input_ids": [101, *ids, 102] if add_special_tokens else ids,
+            "offset_mapping": offsets,
+        }
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    embedder = Mock(
+        model=SimpleNamespace(tokenizer=FixtureTokenizer()),
+        model_name="fixture-embedder",
+        max_seq_length=128,
+        dimension=2,
+    )
+    embedder.count.side_effect = lambda text: len(text.split()) + 2
+    embedder.encode_windows.side_effect = lambda windows, **kwargs: np.tile(
+        [1.0, 0.0], (len(windows), 1)
+    )
+    embedder.encode_query.return_value = np.array([1.0, 0.0], dtype=np.float32)
+    monkeypatch.setattr("paper_rag.api.main.TextEmbedder", lambda **kwargs: embedder)
+    monkeypatch.setattr(
+        "paper_rag.retrieval.embedder.TextEmbedder", lambda **kwargs: embedder
+    )
+
+    config = LLMConfig(
+        api_key="fixture",
+        base_url="https://example.invalid/v1",
+        model="openai/gpt-oss-120b",
+        _env_file=None,
+    )
+    provider = Mock()
+    monkeypatch.setattr("paper_rag.api.main.LLMConfig", lambda: config)
+    monkeypatch.setattr("paper_rag.generation.llm_client.OpenAI", lambda **kw: provider)
+    monkeypatch.setattr(
+        "paper_rag.api.main.GPTOSSTokenCounter",
+        lambda model: SimpleNamespace(count=lambda text: len(text.split())),
+    )
+
+    app = create_app(tmp_path / "library.db", tmp_path / "indexes", tmp_path / "pdfs")
+    with TestClient(app) as client:
+        yield client, embedder.encode_query, provider.chat.completions.create
+
+
+def upload_pdf(client, name, evidence, *, first_page_text=None):
+    with pymupdf.open() as document:
+        document.set_metadata({"title": name})
+        first_page = document.new_page()
+        if first_page_text is not None:
+            first_page.insert_text((72, 72), first_page_text)
+        document.new_page().insert_text((72, 72), evidence)
+        pdf = document.tobytes()
+
+    response = client.post("/papers", files={"file": (f"{name}.pdf", pdf)})
+    assert response.status_code == 201
+    return response.json()["paper"]["paper_id"], pdf
+
+
+def model_response(**payload):
+    message = SimpleNamespace(content=json.dumps(payload, ensure_ascii=False))
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=message, finish_reason="stop")],
+        usage=None,
+        model="fixture-model",
+    )
+
+
+@pytest.mark.parametrize(
+    ("question", "answer", "evidence", "citations"),
+    [
+        (CHINESE_QUESTION, "共有 28 名参与者。[E1]", [FIRST_EVIDENCE], ["E1"]),
+        (
+            CHINESE_QUESTION,
+            "第一篇有 28 人，[E1] 第二篇有 16 人。[E2]",
+            [FIRST_EVIDENCE, SECOND_EVIDENCE],
+            ["E1", "E2"],
+        ),
+        ("研究的 SHA-256 校验和是什么？", "unanswerable", [FIRST_EVIDENCE], []),
+        (ENGLISH_QUERY, "28 participants.", [FIRST_EVIDENCE], ["E1"]),
+    ],
+)
+def test_question_language_and_pdf_citations(
+    workspace, question, answer, evidence, citations
+):
+    client, encode_query, complete = workspace
+    pdfs = dict(
+        upload_pdf(client, f"Paper {i}", text) for i, text in enumerate(evidence)
+    )
+    answer_data = model_response(
+        answer=answer, answerable=bool(citations), citations=citations
+    )
+    chinese = question != ENGLISH_QUERY
+    query = "What is the SHA-256 checksum?" if not citations else ENGLISH_QUERY
+    complete.side_effect = (
+        [model_response(query=query), answer_data] if chinese else [answer_data]
+    )
+
+    response = client.post("/ask", json={"question": question, "paper_ids": list(pdfs)})
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["answer"] == answer
+    assert result["answerable"] is bool(citations)
+    encode_query.assert_called_once_with(query)
+    assert complete.call_count == (2 if chinese else 1)
+    if chinese:
+        assert complete.call_args_list[0].kwargs["messages"][1]["content"] == question
+    messages = complete.call_args.kwargs["messages"]
+    assert ("Simplified Chinese" if chinese else "in English") in messages[0]["content"]
+    assert question in messages[1]["content"]
+    assert {item["evidence_id"] for item in result["citations"]} == set(citations)
+    assert {item["text"] for item in result["citations"]} == set(
+        evidence if citations else []
+    )
+    assert {item["paper_id"] for item in result["citations"]} == set(
+        pdfs if citations else []
+    )
+    for item in result["citations"]:
+        assert item["page_number"] == 2
+        assert item["source_url"].endswith("#page=2")
+        source = client.get(item["source_url"])
+        assert source.status_code == 200
+        assert source.content == pdfs[item["paper_id"]]
+
+
+def test_comparison_ranks_matching_evidence_from_each_paper_first(workspace):
+    client, encode_query, complete = workspace
+    first, _ = upload_pdf(
+        client, "Paper 1", FIRST_EVIDENCE, first_page_text="Introduction."
+    )
+    second, _ = upload_pdf(
+        client, "Paper 2", SECOND_EVIDENCE, first_page_text="Background."
+    )
+    complete.side_effect = [
+        model_response(query=ENGLISH_QUERY),
+        model_response(
+            answer="第一篇 28 人，[E1] 第二篇 16 人。[E2]",
+            answerable=True,
+            citations=["E1", "E2"],
+        ),
+    ]
+
+    response = client.post(
+        "/ask", json={"question": CHINESE_QUESTION, "paper_ids": [first, second]}
+    )
+
+    assert response.status_code == 200, response.text
+    assert [
+        (item["paper_id"], item["text"]) for item in response.json()["citations"]
+    ] == [
+        (first, FIRST_EVIDENCE),
+        (second, SECOND_EVIDENCE),
+    ]
+    encode_query.assert_called_once_with(ENGLISH_QUERY)
+
+
+@pytest.mark.parametrize("failure", ["connection", "invalid translation"])
+def test_chinese_query_model_failure_returns_502(workspace, failure):
+    client, encode_query, complete = workspace
+    paper_id, _ = upload_pdf(client, "Paper", FIRST_EVIDENCE)
+    if failure == "connection":
+        complete.side_effect = APIConnectionError(
+            request=httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        )
+    else:
+        complete.return_value = model_response(query="  ")
+
+    response = client.post(
+        "/ask", json={"question": CHINESE_QUESTION, "paper_ids": [paper_id]}
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": "模型服务调用失败，请稍后重试。"}
+    complete.assert_called_once()
+    encode_query.assert_not_called()
+
+
+def test_serves_the_chinese_workspace():
+    with TestClient(workspace_app) as client:
+        response = client.get("/", follow_redirects=True)
+        image = client.get("/workspace/art.webp")
+
+    assert response.status_code == 200
+    assert response.url.path == "/workspace"
+    assert 'data-question="所选论文的用户实验各有多少名参与者？"' in response.text
+    assert image.status_code == 200
+    assert image.headers["content-type"] == "image/webp"

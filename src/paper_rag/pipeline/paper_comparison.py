@@ -1,5 +1,8 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import replace
+from functools import cache
+from heapq import merge
+from itertools import islice
 
 from paper_rag.generation.answer_parser import (
     AnswerValidationError,
@@ -9,31 +12,9 @@ from paper_rag.generation.answer_parser import (
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import LLMClient
 from paper_rag.generation.prompt_builder import prepare_prompt
-from paper_rag.retrieval.windowed_dense_retriever import (
-    WindowedDenseRetriever,
-    WindowedRetrievalResult,
-)
-
-
-def prioritize_paper_coverage(
-    ranked: Sequence[WindowedRetrievalResult],
-    top_k: int,
-) -> list[WindowedRetrievalResult]:
-    """Give each paper's highest-ranked chunk first access to the budget."""
-    leaders: dict[str, WindowedRetrievalResult] = {}
-    remaining = []
-
-    for hit in ranked:
-        paper_id = hit.chunk.paper_id
-        if paper_id in leaders:
-            remaining.append(hit)
-        else:
-            leaders[paper_id] = hit
-
-    ordered = [*leaders.values(), *remaining]
-    return [
-        replace(hit, rank=rank) for rank, hit in enumerate(ordered[:top_k], start=1)
-    ]
+from paper_rag.generation.query_translation import english_retrieval_query
+from paper_rag.retrieval.paper_retriever import PaperRetriever
+from paper_rag.retrieval.windowed_dense_retriever import WindowedDenseRetriever
 
 
 def compare_papers(
@@ -57,13 +38,30 @@ def compare_papers(
         raise ValueError("Top-k must be at least the number of selected papers.")
     if {chunk.paper_id for chunk in retriever.chunks} != required_papers:
         raise ValueError("The retrieval index does not match the selected papers.")
+    if retriever.embeddings is None:
+        raise ValueError("The comparison index has no embeddings.")
     if budget.max_completion_tokens != llm_client.config.max_completion_tokens:
         raise ValueError("Context budget and LLM completion token limits must match.")
 
-    ranked = retriever.search(question, top_k=len(retriever.chunks))
+    query = english_retrieval_query(question, llm_client)
+    paper_retriever = PaperRetriever(
+        chunks=retriever.chunks,
+        windows=retriever.windows,
+        embeddings=retriever.embeddings,
+        encode_query=cache(retriever.embedder.encode_query),
+    )
+    paper_rankings = [
+        paper_retriever.retrieve(paper_id, query) for paper_id in paper_titles
+    ]
+    # Give every paper's best Hybrid matches a turn before taking deeper results.
+    ranked = merge(*paper_rankings, key=lambda hit: hit.rank)
+    candidates = [
+        replace(hit, rank=rank)
+        for rank, hit in enumerate(islice(ranked, top_k), start=1)
+    ]
     prepared = prepare_prompt(
         question=question,
-        ranked_results=prioritize_paper_coverage(ranked, top_k),
+        ranked_results=candidates,
         count_tokens=count_tokens,
         budget=budget,
         paper_titles=paper_titles,

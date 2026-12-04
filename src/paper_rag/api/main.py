@@ -7,7 +7,6 @@ from threading import Lock
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
-from openai import APIError
 from pydantic import BaseModel, ConfigDict, Field
 
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
@@ -15,7 +14,7 @@ from paper_rag.data.pdf_parser import PaperPDFError
 from paper_rag.generation.answer_parser import AnswerValidationError
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
-from paper_rag.generation.llm_client import LLMClient
+from paper_rag.generation.llm_client import LLMClient, LLMGenerationError
 from paper_rag.generation.token_counter import GPTOSSTokenCounter
 from paper_rag.pipeline.paper_comparison import compare_papers
 from paper_rag.pipeline.paper_importer import import_paper_pdf
@@ -185,7 +184,12 @@ def create_app(
         try:
             config = LLMConfig()
             counter = GPTOSSTokenCounter(config.model)
-            budget = ContextBudget(max_completion_tokens=config.max_completion_tokens)
+            if len(selected) == 1:
+                budget = ContextBudget(
+                    max_completion_tokens=config.max_completion_tokens
+                )
+            else:
+                budget = ContextBudget.for_comparison(config.max_completion_tokens)
         except ValueError as exc:
             raise HTTPException(
                 status_code=503, detail="LLM configuration is invalid."
@@ -231,9 +235,13 @@ def create_app(
                         budget=budget,
                         top_k=max(12, len(paper_ids)),
                     )
-            except (APIError, AnswerValidationError) as exc:
+            except LLMGenerationError as exc:
                 raise HTTPException(
-                    status_code=502, detail="LLM request or answer validation failed."
+                    status_code=502, detail="模型服务调用失败，请稍后重试。"
+                ) from exc
+            except AnswerValidationError as exc:
+                raise HTTPException(
+                    status_code=502, detail="模型回答或引用校验失败，请重试。"
                 ) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
