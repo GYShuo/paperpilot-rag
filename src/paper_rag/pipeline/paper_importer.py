@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
-from paper_rag.data.pdf_parser import parse_paper_pdf
+from paper_rag.data.pdf_parser import PaperPDFError, parse_paper_pdf
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 
 
@@ -12,13 +12,21 @@ def import_paper_pdf(
     index_root: Path,
     device: str = "cpu",
     batch_size: int = 4,
+    *,
+    title_fallback: str | None = None,
+    max_pages: int | None = None,
+    expected_paper_id: str | None = None,
 ) -> tuple[PaperRecord, bool]:
     """Import a PDF and report whether a completed index was reused."""
     if batch_size <= 0:
         raise ValueError("Batch size must be positive.")
 
     pdf_path = pdf_path.resolve()
-    paper = parse_paper_pdf(pdf_path)
+    paper = parse_paper_pdf(
+        pdf_path, title_fallback=title_fallback, max_pages=max_pages
+    )
+    if expected_paper_id is not None and paper.paper_id != expected_paper_id:
+        raise PaperPDFError("上传文件内容已变化，请重新上传。")
     index_dir = index_root.resolve() / paper.paper_id
     registered = next(
         (

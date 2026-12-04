@@ -68,6 +68,8 @@
   .drop span { display: block; color: var(--muted); font-size: 12px; font-weight: 400; }
   .feedback { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
   .error { color: #923b2c; }
+  .import-list { max-height: 150px; overflow: auto; }
+  .import-job { padding: 6px 0; border-bottom: 1px solid var(--line); }
   .search {
     width: 100%; padding: 8px 10px; background: #fff;
     border: 1px solid var(--line); border-radius: 8px; color: inherit;
@@ -162,10 +164,11 @@
       ＋ 上传 PDF <span>点击选择，或将 PDF 拖到这里</span>
     </button>
     <p id="upload-note" class="feedback" role="status" hidden></p>
+    <div id="import-jobs" class="import-list" aria-label="导入任务" hidden></div>
     <input class="search" id="filter" type="search" placeholder="按标题查找论文" aria-label="按标题查找论文">
     <div class="toolbar">
       <output id="count">已选 0 篇</output>
-      <button class="link-button" id="select" type="button" disabled>全选可用</button>
+      <button class="link-button" id="select" type="button" disabled>批量选择</button>
       <button class="link-button" id="clear" type="button" disabled>清空</button>
     </div>
     <div class="paper-list" id="papers" aria-label="可选论文">
@@ -194,7 +197,7 @@
 
     <div class="composer">
       <form id="ask">
-        <textarea id="question" rows="2" placeholder="输入你想了解的论文问题…" aria-label="输入问题"
+        <textarea id="question" rows="2" maxlength="4096" placeholder="输入你想了解的论文问题…" aria-label="输入问题"
           aria-describedby="scope"></textarea>
         <div class="composer-foot">
           <p id="scope">请先勾选论文</p>
@@ -207,10 +210,14 @@
 
 <script>
   const get = (id) => document.getElementById(id);
+  const selectionLimit = 8;
   const state = {
     papers: [], selected: new Set(), loaded: false,
     listError: "", uploading: false, asking: false,
+    activeImports: new Set(), selectAfterImport: new Set(),
   };
+  let importTimer;
+  let importRefresh = 0;
 
   function element(tag, value, className) {
     const node = document.createElement(tag);
@@ -237,7 +244,7 @@
     const count = state.selected.size;
     get("count").value = `已选 ${count} 篇`;
     get("scope").textContent = count ? `检索范围 · ${count} 篇论文` : "请先勾选论文";
-    get("select").disabled = !state.papers.some(
+    get("select").disabled = count >= selectionLimit || !state.papers.some(
       (paper) => paper.status === "ready" && !state.selected.has(paper.paper_id),
     );
     get("clear").disabled = count === 0;
@@ -271,6 +278,11 @@
       label.classList.toggle("disabled", checkbox.disabled);
       if (checkbox.disabled) title.append(element("small", "索引不可用"));
       checkbox.addEventListener("change", () => {
+        if (checkbox.checked && state.selected.size >= selectionLimit) {
+          checkbox.checked = false;
+          get("scope").textContent = `每次最多选择 ${selectionLimit} 篇论文`;
+          return;
+        }
         if (checkbox.checked) state.selected.add(paper.paper_id);
         else state.selected.delete(paper.paper_id);
         label.classList.toggle("checked", checkbox.checked);
@@ -304,37 +316,91 @@
     node.classList.toggle("error", isError);
   }
 
+  async function refreshImports() {
+    const refresh = ++importRefresh;
+    clearTimeout(importTimer);
+    const list = get("import-jobs");
+    try {
+      const jobs = await request("/paper-imports");
+      if (refresh !== importRefresh) return;
+      const labels = { queued: "等待导入", indexing: "正在构建索引", failed: "导入失败" };
+      list.replaceChildren();
+      const visible = jobs.filter((job) => job.status !== "ready");
+      list.hidden = !visible.length;
+      for (const job of visible) {
+        const row = element("div", "", "import-job");
+        row.append(element("p", `${job.filename} · ${labels[job.status]}`, "feedback"));
+        if (job.status === "failed") {
+          row.append(element("p", job.error, "feedback error"));
+          const retry = element("button", "重试导入", "link-button");
+          retry.type = "button";
+          retry.addEventListener("click", async () => {
+            retry.disabled = true;
+            try {
+              await request(`/paper-imports/${encodeURIComponent(job.paper_id)}/retry`, { method: "POST" });
+              state.selectAfterImport.add(job.paper_id);
+              await refreshImports();
+            } catch (error) {
+              retry.disabled = false;
+              uploadNote(error.message, true);
+            }
+          });
+          row.append(retry);
+        }
+        list.append(row);
+      }
+      const completed = jobs.filter((job) => job.status === "ready" && (
+        state.activeImports.has(job.paper_id) || state.selectAfterImport.has(job.paper_id)
+      ));
+      state.activeImports = new Set(
+        jobs.filter((job) => job.status === "queued" || job.status === "indexing").map((job) => job.paper_id),
+      );
+      for (const job of completed) {
+        if (state.selectAfterImport.delete(job.paper_id) && state.selected.size < selectionLimit) {
+          state.selected.add(job.paper_id);
+        }
+      }
+      if (completed.length) await refreshPapers();
+    } catch (error) {
+      if (refresh !== importRefresh) return;
+      list.hidden = false;
+      const retry = element("button", "重新加载导入任务", "link-button");
+      retry.type = "button";
+      retry.addEventListener("click", refreshImports);
+      list.replaceChildren(element("p", error.message, "feedback error"), retry);
+    }
+    if (refresh === importRefresh && state.activeImports.size) {
+      importTimer = setTimeout(refreshImports, 1500);
+    }
+  }
+
   async function upload(files) {
     if (!files.length || state.uploading) return;
     state.uploading = true;
     get("upload").disabled = true;
     const problems = [];
-    let added = 0;
-    let reused = 0;
-    for (const [index, file] of files.entries()) {
-      uploadNote(`正在导入 ${index + 1}/${files.length} · ${file.name}`);
-      const form = new FormData();
-      form.append("file", file);
-      try {
-        const result = await request("/papers", { method: "POST", body: form });
-        const paper = result.paper;
-        state.papers = [paper, ...state.papers.filter((item) => item.paper_id !== paper.paper_id)];
-        if (paper.status === "ready") state.selected.add(paper.paper_id);
-        if (result.reused_index) reused += 1;
-        else added += 1;
-      } catch (error) {
-        problems.push(`${file.name} · ${error.message}`);
+    let submitted = 0;
+    try {
+      for (const [index, file] of files.entries()) {
+        uploadNote(`正在上传 ${index + 1}/${files.length} · ${file.name}`);
+        const form = new FormData();
+        form.append("file", file);
+        try {
+          const job = await request("/paper-imports", { method: "POST", body: form });
+          state.selectAfterImport.add(job.paper_id);
+          submitted += 1;
+        } catch (error) {
+          problems.push(`${file.name} · ${error.message}`);
+        }
       }
+      if (submitted) get("filter").value = "";
+      const summary = submitted ? `已提交 ${submitted} 篇论文。` : "";
+      uploadNote([summary, ...problems].filter(Boolean).join(" "), problems.length > 0);
+      await refreshImports();
+    } finally {
+      state.uploading = false;
+      get("upload").disabled = false;
     }
-    if (added || reused) {
-      get("filter").value = "";
-      renderPapers();
-      await refreshPapers();
-    }
-    const summary = added || reused ? `新导入 ${added} 篇，已在库中 ${reused} 篇。` : "";
-    uploadNote([summary, ...problems].filter(Boolean).join(" "), problems.length > 0);
-    state.uploading = false;
-    get("upload").disabled = false;
   }
 
   function scrollTo(node) {
@@ -433,6 +499,7 @@
   get("filter").addEventListener("input", renderPapers);
   get("select").addEventListener("click", () => {
     for (const paper of state.papers) {
+      if (state.selected.size >= selectionLimit) break;
       if (paper.status === "ready") state.selected.add(paper.paper_id);
     }
     renderPapers();
@@ -507,6 +574,7 @@
   art.addEventListener("error", hideArt);
   if (art.complete && !art.naturalWidth) hideArt();
   void refreshPapers();
+  void refreshImports();
 </script>
 </body>
 </html>

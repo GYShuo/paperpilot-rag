@@ -1,5 +1,8 @@
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 
+from paper_rag.api import main as api
 from paper_rag.api.main import QA_ERROR_HEADER, create_app
 from paper_rag.api.web import app as workspace_app
 from paper_rag.generation.config import LLMConfig
@@ -274,12 +278,95 @@ def test_chinese_query_distinguishes_model_failures(
 
 
 def test_serves_the_chinese_workspace():
-    with TestClient(workspace_app) as client:
-        response = client.get("/", follow_redirects=True)
-        image = client.get("/workspace/art.webp")
+    client = TestClient(workspace_app)
+    response = client.get("/", follow_redirects=True)
+    image = client.get("/workspace/art.webp")
 
     assert response.status_code == 200
     assert response.url.path == "/workspace"
     assert 'data-question="所选论文的用户实验各有多少名参与者？"' in response.text
     assert image.status_code == 200
     assert image.headers["content-type"] == "image/webp"
+
+
+def wait_for_job(client, paper_id, status, attempts=1):
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        job = client.get(f"/paper-imports/{paper_id}").json()
+        if job["status"] == status and job["attempts"] == attempts:
+            return job
+        sleep(0.02)
+    pytest.fail(f"Import did not reach {status}: {job}")
+
+
+def test_queued_import_does_not_block_an_existing_paper_question(
+    workspace, monkeypatch
+):
+    client, _, complete = workspace
+    ready, _ = upload_pdf(client, "Existing", FIRST_EVIDENCE)
+    with pymupdf.open() as document:
+        document.new_page().insert_text((72, 72), SECOND_EVIDENCE)
+        pdf = document.tobytes()
+
+    started, release = Event(), Event()
+    import_pdf = api.import_paper_pdf
+
+    def block_background_import(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return import_pdf(*args, **kwargs)
+
+    monkeypatch.setattr(api, "import_paper_pdf", block_background_import)
+    complete.return_value = model_response(
+        claims=[
+            {
+                "text": "28 participants.",
+                "citations": [{"evidence_id": "E1", "quote": "28 participants"}],
+            }
+        ]
+    )
+    queued = client.post("/paper-imports", files={"file": ("New paper.pdf", pdf)})
+    assert queued.status_code == 202
+    paper_id = queued.json()["paper_id"]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            assert started.wait(3)
+            duplicate = client.post(
+                "/paper-imports", files={"file": ("Duplicate.pdf", pdf)}
+            )
+            assert duplicate.json()["paper_id"] == paper_id
+            assert duplicate.json()["status"] == "indexing"
+            ask = executor.submit(
+                client.post,
+                "/ask",
+                json={"question": ENGLISH_QUERY, "paper_ids": [ready]},
+            )
+            assert ask.result(timeout=2).json()["answer"] == "28 participants."
+        finally:
+            release.set()
+
+    wait_for_job(client, paper_id, "ready")
+    assert client.get(f"/papers/{paper_id}").json()["title"] == "New paper"
+    assert client.get(f"/papers/{paper_id}/pdf").content == pdf
+    assert len(client.get("/paper-imports").json()) == 1
+
+
+def test_failed_queued_import_persists_and_can_be_retried(workspace):
+    client, _, _ = workspace
+    incoming = client.post(
+        "/paper-imports", files={"file": ("invalid.pdf", b"not a pdf")}
+    ).json()
+    paper_id = incoming["paper_id"]
+    failed = wait_for_job(client, paper_id, "failed")
+    assert failed["error"]
+    assert client.post(f"/paper-imports/{paper_id}/retry").status_code == 202
+    wait_for_job(client, paper_id, "failed", attempts=2)
+    assert client.get(f"/papers/{paper_id}").status_code == 404
+
+
+def test_rejects_oversized_pdf_before_enqueuing(workspace, monkeypatch):
+    client, _, _ = workspace
+    monkeypatch.setattr("paper_rag.api.uploads.MAX_UPLOAD_BYTES", 5)
+    response = client.post("/paper-imports", files={"file": ("large.pdf", b"bigger")})
+    assert response.status_code == 413
+    assert client.get("/paper-imports").json() == []

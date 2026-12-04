@@ -1,16 +1,18 @@
+from asyncio import to_thread
+from contextlib import asynccontextmanager
 from datetime import UTC
 from email.utils import format_datetime, parsedate_to_datetime
 from functools import cache
 from hashlib import file_digest
 from pathlib import Path
-from shutil import copyfileobj
-from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Event, Lock, Thread
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from paper_rag.api.uploads import store_pdf
+from paper_rag.data.import_jobs import ImportJob, ImportJobs, ImportStatus
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
 from paper_rag.data.pdf_parser import PaperPDFError
 from paper_rag.generation.answer_parser import AnswerValidationError
@@ -22,6 +24,7 @@ from paper_rag.generation.llm_client import (
     ModelErrorCode,
 )
 from paper_rag.generation.token_counter import GPTOSSTokenCounter
+from paper_rag.pipeline.import_worker import run_import_worker
 from paper_rag.pipeline.paper_comparison import compare_papers
 from paper_rag.pipeline.paper_importer import import_paper_pdf
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
@@ -31,6 +34,7 @@ from paper_rag.retrieval.paper_retriever import PaperRetriever
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 
 QA_ERROR_HEADER = "X-PaperPilot-Error"
+MAX_PDF_PAGES = 250
 MODEL_ERRORS: dict[ModelErrorCode, tuple[int, str]] = {
     "model_timeout": (504, "模型服务响应超时，请稍后重试。"),
     "model_rate_limited": (429, "模型服务达到请求限额，请稍后重试。"),
@@ -78,11 +82,19 @@ class UploadResponse(BaseModel):
     reused_index: bool
 
 
+class ImportResponse(BaseModel):
+    paper_id: str
+    filename: str
+    status: ImportStatus
+    error: str | None
+    attempts: int
+
+
 class AskRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    question: str = Field(min_length=1)
-    paper_ids: list[str] = Field(min_length=1)
+    question: str = Field(min_length=1, max_length=4096)
+    paper_ids: list[str] = Field(min_length=1, max_length=8)
 
 
 class CitationResponse(BaseModel):
@@ -135,10 +147,46 @@ def create_app(
     db_path: Path = Path("storage/metadata/paper_library.sqlite3"),
     index_root: Path = Path("data/indexes/library"),
     upload_root: Path = Path("storage/metadata/uploaded_pdfs"),
+    *,
+    process_imports: bool = True,
 ) -> FastAPI:
-    app = FastAPI(title="PaperPilot API")
     library = PaperLibrary(db_path)
-    model_lock = Lock()
+    jobs = ImportJobs(db_path)
+    staging_lock = Lock()
+    import_lock = Lock()
+    embedder_init_lock = Lock()
+
+    def import_queued_pdf(job: ImportJob) -> None:
+        with import_lock:
+            import_paper_pdf(
+                Path(job.pdf_path),
+                library,
+                index_root,
+                title_fallback=Path(job.filename).stem,
+                max_pages=MAX_PDF_PAGES,
+                expected_paper_id=job.paper_id,
+            )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if not process_imports:
+            yield
+            return
+        stop = Event()
+        worker = Thread(
+            target=run_import_worker,
+            args=(jobs, import_queued_pdf, stop),
+            name="paper-import-worker",
+            daemon=True,
+        )
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            await to_thread(worker.join, 1)
+
+    app = FastAPI(title="PaperPilot API", lifespan=lifespan)
 
     @cache
     def get_embedder() -> TextEmbedder:
@@ -155,6 +203,37 @@ def create_app(
                 )
             selected.append(record)
         return selected
+
+    def get_import_job(paper_id: str) -> ImportJob:
+        job = jobs.get(paper_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="找不到该导入任务。")
+        return job
+
+    @app.get("/paper-imports", response_model=list[ImportResponse])
+    def list_import_jobs() -> list[ImportJob]:
+        return jobs.list()
+
+    @app.get("/paper-imports/{paper_id}", response_model=ImportResponse)
+    def get_import(paper_id: str) -> ImportJob:
+        return get_import_job(paper_id)
+
+    @app.post("/paper-imports", status_code=202, response_model=ImportResponse)
+    def enqueue_paper(file: UploadFile) -> ImportJob:
+        stored = store_pdf(file, upload_root / "queued", staging_lock, stable_name=True)
+        return jobs.enqueue(stored.paper_id, stored.filename, stored.path)
+
+    @app.post(
+        "/paper-imports/{paper_id}/retry",
+        status_code=202,
+        response_model=ImportResponse,
+    )
+    def retry_import(paper_id: str) -> ImportJob:
+        job = get_import_job(paper_id)
+        if job.status == "ready":
+            raise HTTPException(status_code=409, detail="这篇论文已入库。")
+        jobs.retry(paper_id)
+        return get_import_job(paper_id)
 
     @app.get("/papers")
     def list_papers() -> list[PaperResponse]:
@@ -199,30 +278,16 @@ def create_app(
 
     @app.post("/papers", status_code=201, responses={200: {"model": UploadResponse}})
     def upload_paper(file: UploadFile, response: Response) -> UploadResponse:
-        filename = (file.filename or "paper.pdf").replace("\\", "/").replace("\x00", "")
-        stem = Path(filename).stem[:80] or "paper"
-
-        upload_root.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".upload-", dir=upload_root) as directory:
-            staged = Path(directory) / "incoming.pdf"
-            with staged.open("wb") as target:
-                copyfileobj(file.file, target)
-            with staged.open("rb") as source:
-                fingerprint = file_digest(source, "sha256").hexdigest()
-
-            with model_lock:
-                folder = upload_root / fingerprint
-                folder.mkdir(exist_ok=True)
-                existing = next(folder.glob("*.pdf"), None)
-                pdf_path = existing if existing is not None else folder / f"{stem}.pdf"
-                staged.replace(pdf_path)
-
-                try:
-                    record, reused = import_paper_pdf(pdf_path, library, index_root)
-                except PaperPDFError as exc:
-                    if existing is None:
-                        pdf_path.unlink(missing_ok=True)
-                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+        with import_lock:
+            stored = store_pdf(file, upload_root, staging_lock)
+            try:
+                record, reused = import_paper_pdf(
+                    stored.path, library, index_root, max_pages=MAX_PDF_PAGES
+                )
+            except PaperPDFError as exc:
+                if stored.created:
+                    stored.path.unlink(missing_ok=True)
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         if reused:
             response.status_code = 200
@@ -254,62 +319,62 @@ def create_app(
             ) from exc
 
         titles = {record.paper_id: record.title for record in selected}
-        with model_lock:
+        with embedder_init_lock:
             embedder = get_embedder()
-            try:
-                if len(selected) == 1:
-                    store = WindowedIndexStore(selected[0].index_dir)
-                    retriever = PaperRetriever.from_store(
-                        store, embedder, show_progress_bar=False
-                    )
-                    if selected[0].paper_id not in retriever.paper_ids:
-                        raise ValueError("Index and paper ID do not match.")
-                else:
-                    library_retriever, titles = load_library_retriever(
-                        library, embedder, paper_ids
-                    )
-            except (OSError, EOFError, TypeError, ValueError) as exc:
-                raise HTTPException(
-                    status_code=503, detail="Unable to load the selected index."
-                ) from exc
+        try:
+            if len(selected) == 1:
+                store = WindowedIndexStore(selected[0].index_dir)
+                retriever = PaperRetriever.from_store(
+                    store, embedder, show_progress_bar=False
+                )
+                if selected[0].paper_id not in retriever.paper_ids:
+                    raise ValueError("Index and paper ID do not match.")
+            else:
+                library_retriever, titles = load_library_retriever(
+                    library, embedder, paper_ids
+                )
+        except (OSError, EOFError, TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=503, detail="Unable to load the selected index."
+            ) from exc
 
-            client = LLMClient(config)
-            try:
-                if len(selected) == 1:
-                    result = RAGPipeline(
-                        retriever=retriever,
-                        llm_client=client,
-                        count_tokens=counter.count,
-                        budget=budget,
-                    ).answer(
-                        paper_id=paper_ids[0],
-                        question=payload.question,
-                        cited_claims=True,
-                    )
-                    answer = result.answer
-                else:
-                    answer = compare_papers(
-                        question=payload.question,
-                        retriever=library_retriever,
-                        paper_titles=titles,
-                        llm_client=client,
-                        count_tokens=counter.count,
-                        budget=budget,
-                        top_k=max(12, len(paper_ids)),
-                        cited_claims=True,
-                    )
-            except LLMGenerationError as exc:
-                raise model_error_response(exc) from exc
-            except AnswerValidationError as exc:
-                raise HTTPException(
-                    status_code=502,
-                    detail="模型回答或引用校验失败，请重试。",
-                    headers={QA_ERROR_HEADER: "answer_validation_failed"},
-                ) from exc
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
-            finally:
-                client.close()
+        client = LLMClient(config)
+        try:
+            if len(selected) == 1:
+                result = RAGPipeline(
+                    retriever=retriever,
+                    llm_client=client,
+                    count_tokens=counter.count,
+                    budget=budget,
+                ).answer(
+                    paper_id=paper_ids[0],
+                    question=payload.question,
+                    cited_claims=True,
+                )
+                answer = result.answer
+            else:
+                answer = compare_papers(
+                    question=payload.question,
+                    retriever=library_retriever,
+                    paper_titles=titles,
+                    llm_client=client,
+                    count_tokens=counter.count,
+                    budget=budget,
+                    top_k=max(12, len(paper_ids)),
+                    cited_claims=True,
+                )
+        except LLMGenerationError as exc:
+            raise model_error_response(exc) from exc
+        except AnswerValidationError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="模型回答或引用校验失败，请重试。",
+                headers={QA_ERROR_HEADER: "answer_validation_failed"},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        finally:
+            client.close()
 
         citations = []
         for citation in answer.citations:

@@ -101,7 +101,12 @@ def _page_paragraphs(page: pymupdf.Page) -> list[PaperParagraph]:
     ]
 
 
-def parse_paper_pdf(pdf_path: str | Path) -> PaperDocument:
+def parse_paper_pdf(
+    pdf_path: str | Path,
+    *,
+    title_fallback: str | None = None,
+    max_pages: int | None = None,
+) -> PaperDocument:
     """Extract PDF text while keeping each section index equal to its page index."""
     path = Path(pdf_path)
     pdf_bytes = path.read_bytes()
@@ -116,9 +121,11 @@ def parse_paper_pdf(pdf_path: str | Path) -> PaperDocument:
             raise PaperPDFError(f"Not a PDF document: {path.name}")
         if document.needs_pass:
             raise PaperPDFError(f"PDF requires a password: {path.name}")
+        if max_pages is not None and document.page_count > max_pages:
+            raise PaperPDFError(f"PDF 最多支持 {max_pages} 页。")
 
         metadata = document.metadata or {}
-        title = clean_text(metadata.get("title")) or path.stem
+        title = clean_text(metadata.get("title")) or title_fallback or path.stem
         sections: list[PaperSection] = []
 
         for page_index, page in enumerate(document):

@@ -1,3 +1,5 @@
+from threading import Lock
+
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
@@ -15,6 +17,7 @@ class TextEmbedder:
         device: str = "cpu",
     ):
         self.model_name = model_name
+        self._query_lock = Lock()
         self.model = SentenceTransformer(
             model_name,
             device=device,
@@ -180,11 +183,12 @@ class TextEmbedder:
         if not query.strip():
             raise ValueError("Query cannot be empty.")
 
-        embedding = self.model.encode(
-            query,
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-        )
+        with self._query_lock:
+            embedding = self.model.encode(
+                query,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+            )
 
         vector = np.asarray(embedding, dtype=np.float32)
 

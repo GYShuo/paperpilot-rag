@@ -85,7 +85,8 @@ def main() -> int:
             }
         )
         client = TestClient(
-            create_app(db_path=LIBRARY_DB), raise_server_exceptions=False
+            create_app(db_path=LIBRARY_DB, process_imports=False),
+            raise_server_exceptions=False,
         )
 
     results = []
