@@ -1,0 +1,68 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from paper_rag.data.paper_library import PaperLibrary, PaperRecord
+from paper_rag.data.pdf_parser import parse_paper_pdf
+from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
+
+
+def import_paper_pdf(
+    pdf_path: Path,
+    library: PaperLibrary,
+    index_root: Path,
+    device: str = "cpu",
+    batch_size: int = 4,
+) -> tuple[PaperRecord, bool]:
+    """Import a PDF and report whether a completed index was reused."""
+    if batch_size <= 0:
+        raise ValueError("Batch size must be positive.")
+
+    pdf_path = pdf_path.resolve()
+    paper = parse_paper_pdf(pdf_path)
+    index_dir = index_root.resolve() / paper.paper_id
+    registered = next(
+        (
+            record
+            for record in library.list_papers()
+            if record.paper_id == paper.paper_id
+        ),
+        None,
+    )
+
+    if registered is not None:
+        previous_dir = Path(registered.index_dir)
+        try:
+            return library.register_indexed_paper(paper, pdf_path, previous_dir), True
+        except (FileNotFoundError, EOFError, TypeError, ValueError):
+            if previous_dir == index_dir and index_dir.exists():
+                raise
+
+    if index_dir.exists():
+        return library.register_indexed_paper(paper, pdf_path, index_dir), True
+
+    # Load the encoder only when a new index is needed.
+    from paper_rag.pipeline.windowed_index_builder import build_windowed_index
+    from paper_rag.retrieval.embedder import TextEmbedder
+
+    index_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".import-", dir=index_dir.parent) as directory:
+        staged_index = Path(directory) / "index"
+        embedder = TextEmbedder(device=device)
+        build_windowed_index(
+            papers=[paper],
+            embedder=embedder,
+            store=WindowedIndexStore(staged_index),
+            chunk_token_counter=embedder,
+            batch_size=batch_size,
+            source_label=str(pdf_path),
+        )
+
+        try:
+            staged_index.rename(index_dir)
+        except OSError:
+            # A concurrent import may have published this index first.
+            if not index_dir.is_dir():
+                raise
+            return library.register_indexed_paper(paper, pdf_path, index_dir), True
+
+    return library.register_indexed_paper(paper, pdf_path, index_dir), False

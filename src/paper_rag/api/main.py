@@ -1,0 +1,269 @@
+from functools import cache
+from hashlib import file_digest
+from pathlib import Path
+from shutil import copyfileobj
+from tempfile import TemporaryDirectory
+from threading import Lock
+
+from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse
+from openai import APIError
+from pydantic import BaseModel, ConfigDict, Field
+
+from paper_rag.data.paper_library import PaperLibrary, PaperRecord
+from paper_rag.data.pdf_parser import PaperPDFError
+from paper_rag.generation.answer_parser import AnswerValidationError
+from paper_rag.generation.config import LLMConfig
+from paper_rag.generation.context_packer import ContextBudget
+from paper_rag.generation.llm_client import LLMClient
+from paper_rag.generation.token_counter import GPTOSSTokenCounter
+from paper_rag.pipeline.paper_comparison import compare_papers
+from paper_rag.pipeline.paper_importer import import_paper_pdf
+from paper_rag.pipeline.rag_pipeline import RAGPipeline
+from paper_rag.retrieval.embedder import TextEmbedder
+from paper_rag.retrieval.library_retriever import load_library_retriever
+from paper_rag.retrieval.paper_retriever import PaperRetriever
+from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
+
+
+class PaperResponse(BaseModel):
+    paper_id: str
+    title: str
+    status: str
+    created_at: str
+
+
+class UploadResponse(BaseModel):
+    paper: PaperResponse
+    reused_index: bool
+
+
+class AskRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    question: str = Field(min_length=1)
+    paper_ids: list[str] = Field(min_length=1)
+
+
+class CitationResponse(BaseModel):
+    evidence_id: str
+    paper_id: str
+    paper_title: str
+    page: str
+    page_number: int
+    source_url: str
+    text: str
+
+
+class AskResponse(BaseModel):
+    answerable: bool
+    answer: str
+    citations: list[CitationResponse]
+
+
+def paper_response(record: PaperRecord) -> PaperResponse:
+    status = record.status
+    if status == "ready" and not WindowedIndexStore(record.index_dir).exists():
+        status = "unavailable"
+
+    return PaperResponse(
+        paper_id=record.paper_id,
+        title=record.title,
+        status=status,
+        created_at=record.created_at,
+    )
+
+
+def create_app(
+    db_path: Path = Path("storage/metadata/paper_library.sqlite3"),
+    index_root: Path = Path("data/indexes/library"),
+    upload_root: Path = Path("storage/metadata/uploaded_pdfs"),
+) -> FastAPI:
+    app = FastAPI(title="PaperPilot API")
+    library = PaperLibrary(db_path)
+    model_lock = Lock()
+
+    @cache
+    def get_embedder() -> TextEmbedder:
+        return TextEmbedder(device="cpu")
+
+    def get_papers(paper_ids: list[str]) -> list[PaperRecord]:
+        records = {record.paper_id: record for record in library.list_papers()}
+        selected = []
+        for paper_id in paper_ids:
+            record = records.get(paper_id)
+            if record is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Unknown paper: {paper_id}"
+                )
+            selected.append(record)
+        return selected
+
+    @app.get("/papers")
+    def list_papers() -> list[PaperResponse]:
+        return [paper_response(record) for record in library.list_papers()]
+
+    @app.get("/papers/{paper_id}")
+    def get_paper(paper_id: str) -> PaperResponse:
+        return paper_response(get_papers([paper_id])[0])
+
+    @app.get(
+        "/papers/{paper_id}/pdf",
+        response_class=FileResponse,
+        responses={200: {"content": {"application/pdf": {}}}},
+    )
+    def get_paper_pdf(paper_id: str) -> FileResponse:
+        record = get_papers([paper_id])[0]
+        pdf_path = Path(record.pdf_path)
+
+        try:
+            with pdf_path.open("rb") as source:
+                fingerprint = file_digest(source, "sha256").hexdigest()
+        except (FileNotFoundError, IsADirectoryError) as exc:
+            raise HTTPException(
+                status_code=404, detail="Source PDF is missing."
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=503, detail="Source PDF is unreadable."
+            ) from exc
+
+        if fingerprint != record.sha256:
+            raise HTTPException(
+                status_code=409, detail="Source PDF differs from the indexed version."
+            )
+
+        return FileResponse(
+            path=pdf_path,
+            media_type="application/pdf",
+            filename=pdf_path.name,
+            content_disposition_type="inline",
+        )
+
+    @app.post("/papers", status_code=201, responses={200: {"model": UploadResponse}})
+    def upload_paper(file: UploadFile, response: Response) -> UploadResponse:
+        filename = (file.filename or "paper.pdf").replace("\\", "/").replace("\x00", "")
+        stem = Path(filename).stem[:80] or "paper"
+
+        upload_root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".upload-", dir=upload_root) as directory:
+            staged = Path(directory) / "incoming.pdf"
+            with staged.open("wb") as target:
+                copyfileobj(file.file, target)
+            with staged.open("rb") as source:
+                fingerprint = file_digest(source, "sha256").hexdigest()
+
+            with model_lock:
+                folder = upload_root / fingerprint
+                folder.mkdir(exist_ok=True)
+                existing = next(folder.glob("*.pdf"), None)
+                pdf_path = existing if existing is not None else folder / f"{stem}.pdf"
+                staged.replace(pdf_path)
+
+                try:
+                    record, reused = import_paper_pdf(pdf_path, library, index_root)
+                except PaperPDFError as exc:
+                    if existing is None:
+                        pdf_path.unlink(missing_ok=True)
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if reused:
+            response.status_code = 200
+        return UploadResponse(paper=paper_response(record), reused_index=reused)
+
+    @app.post("/ask")
+    def ask(payload: AskRequest, request: Request) -> AskResponse:
+        paper_ids = list(dict.fromkeys(payload.paper_ids))
+        selected = get_papers(paper_ids)
+        for record in selected:
+            if paper_response(record).status != "ready":
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Paper index is unavailable: {record.paper_id}",
+                )
+
+        try:
+            config = LLMConfig()
+            counter = GPTOSSTokenCounter(config.model)
+            budget = ContextBudget(max_completion_tokens=config.max_completion_tokens)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=503, detail="LLM configuration is invalid."
+            ) from exc
+
+        titles = {record.paper_id: record.title for record in selected}
+        with model_lock:
+            embedder = get_embedder()
+            try:
+                if len(selected) == 1:
+                    store = WindowedIndexStore(selected[0].index_dir)
+                    retriever = PaperRetriever.from_store(
+                        store, embedder, show_progress_bar=False
+                    )
+                    if selected[0].paper_id not in retriever.paper_ids:
+                        raise ValueError("Index and paper ID do not match.")
+                else:
+                    library_retriever, titles = load_library_retriever(
+                        library, embedder, paper_ids
+                    )
+            except (OSError, EOFError, TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=503, detail="Unable to load the selected index."
+                ) from exc
+
+            client = LLMClient(config)
+            try:
+                if len(selected) == 1:
+                    result = RAGPipeline(
+                        retriever=retriever,
+                        llm_client=client,
+                        count_tokens=counter.count,
+                        budget=budget,
+                    ).answer(paper_id=paper_ids[0], question=payload.question)
+                    answer = result.answer
+                else:
+                    answer = compare_papers(
+                        question=payload.question,
+                        retriever=library_retriever,
+                        paper_titles=titles,
+                        llm_client=client,
+                        count_tokens=counter.count,
+                        budget=budget,
+                        top_k=max(12, len(paper_ids)),
+                    )
+            except (APIError, AnswerValidationError) as exc:
+                raise HTTPException(
+                    status_code=502, detail="LLM request or answer validation failed."
+                ) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            finally:
+                client.close()
+
+        citations = []
+        for citation in answer.citations:
+            chunk = citation.chunk
+            page_number = chunk.section_index + 1
+            pdf_url = request.url_for("get_paper_pdf", paper_id=chunk.paper_id)
+            citations.append(
+                CitationResponse(
+                    evidence_id=citation.evidence_id,
+                    paper_id=chunk.paper_id,
+                    paper_title=titles[chunk.paper_id],
+                    page=chunk.section_name,
+                    page_number=page_number,
+                    source_url=f"{pdf_url}#page={page_number}",
+                    text=chunk.text,
+                )
+            )
+
+        return AskResponse(
+            answerable=answer.answerable,
+            answer=answer.answer,
+            citations=citations,
+        )
+
+    return app
+
+
+app = create_app()

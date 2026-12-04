@@ -1,4 +1,4 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
@@ -42,12 +42,13 @@ class EvidenceBlock:
     retrieval_rank: int
     score: float
     chunk: SentenceTokenChunk
+    paper_title: str | None = None
 
     def render(self) -> str:
-        return (
-            f"[{self.evidence_id}] Section: {self.chunk.section_name}\n"
-            f"{self.chunk.text}"
-        )
+        label = f"Section: {self.chunk.section_name}"
+        if self.paper_title is not None:
+            label = f"Paper: {self.paper_title} | {label}"
+        return f"[{self.evidence_id}] {label}\n{self.chunk.text}"
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,8 @@ def pack_context(
     ranked_results: Sequence[RankedChunkLike],
     count_tokens: Callable[[str], int],
     budget: ContextBudget,
+    *,
+    paper_titles: Mapping[str, str] | None = None,
 ) -> PackedContext:
     """Pack complete V2 parent chunks under the evidence token budget."""
     limit = budget.effective_context_tokens
@@ -102,14 +105,23 @@ def pack_context(
 
         if source is None:
             source = current_source
-        elif source != current_source:
+        elif chunk.split != source[1] or (
+            paper_titles is None and chunk.paper_id != source[0]
+        ):
             raise ValueError("Chunks must belong to the same paper and split.")
+
+        title = None
+        if paper_titles is not None:
+            if chunk.paper_id not in paper_titles:
+                raise ValueError(f"Chunk is outside the paper scope: {chunk.paper_id}")
+            title = paper_titles[chunk.paper_id]
 
         block = EvidenceBlock(
             evidence_id=f"E{len(selected) + 1}",
             retrieval_rank=result.rank,
             score=result.score,
             chunk=chunk,
+            paper_title=title,
         )
 
         block_text = block.render()

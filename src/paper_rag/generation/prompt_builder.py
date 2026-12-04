@@ -1,4 +1,4 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from openai.types.chat import ChatCompletionMessageParam
@@ -29,6 +29,15 @@ SYSTEM_PROMPT = (
     "supporting citation.\n"
     'Otherwise return {"answer": "unanswerable", "answerable": false, '
     '"citations": []}.'
+)
+
+
+COMPARISON_INSTRUCTIONS = (
+    "\nCompare the selected papers using the title attached to each evidence block. "
+    "Attribute each claim to its paper and include supporting evidence IDs for "
+    "every selected paper in the citations list. "
+    "If the comparison cannot be supported for every selected paper, return "
+    "the unanswerable response."
 )
 
 
@@ -63,6 +72,8 @@ def prepare_prompt(
     count_tokens: Callable[[str], int],
     budget: ContextBudget,
     message_overhead_tokens: int = 128,
+    *,
+    paper_titles: Mapping[str, str] | None = None,
 ) -> PreparedPrompt:
     """Prepare evidence and messages under a local request token estimate."""
 
@@ -74,7 +85,11 @@ def prepare_prompt(
     if type(message_overhead_tokens) is not int or message_overhead_tokens < 0:
         raise ValueError("Message overhead must be a nonnegative integer.")
 
-    fixed_tokens = count_tokens(SYSTEM_PROMPT) + message_overhead_tokens
+    system_prompt = SYSTEM_PROMPT
+    if paper_titles is not None:
+        system_prompt += COMPARISON_INSTRUCTIONS
+
+    fixed_tokens = count_tokens(system_prompt) + message_overhead_tokens
 
     empty_prompt_tokens = fixed_tokens + count_tokens(build_user_prompt(question, ""))
 
@@ -100,6 +115,7 @@ def prepare_prompt(
             ranked_results,
             count_tokens,
             adjusted_budget,
+            paper_titles=paper_titles,
         )
 
         user_prompt = build_user_prompt(
@@ -127,7 +143,7 @@ def prepare_prompt(
     messages: list[ChatCompletionMessageParam] = [
         {
             "role": "system",
-            "content": SYSTEM_PROMPT,
+            "content": system_prompt,
         },
         {
             "role": "user",

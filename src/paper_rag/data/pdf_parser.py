@@ -1,0 +1,144 @@
+from dataclasses import dataclass
+from hashlib import sha256
+from itertools import groupby
+from pathlib import Path
+
+import pymupdf
+
+from paper_rag.data.normalizer import clean_text
+from paper_rag.schemas import PaperDocument, PaperParagraph, PaperSection
+
+
+class PaperPDFError(ValueError):
+    """A PDF cannot be imported as a text-based paper."""
+
+
+@dataclass(frozen=True)
+class _TextBlock:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    text: str
+
+
+def _order_blocks(blocks: list[_TextBlock], midpoint: float) -> list[_TextBlock]:
+    """Read simple two-column bands from left to right."""
+    ordered = sorted(blocks, key=lambda block: (block.y0, block.x0))
+    result: list[_TextBlock] = []
+
+    def spans_middle(block: _TextBlock) -> bool:
+        return block.x0 < midpoint < block.x1
+
+    for spanning, band in groupby(ordered, key=spans_middle):
+        group = list(band)
+        if spanning:
+            result.extend(group)
+            continue
+
+        left = [block for block in group if block.x1 <= midpoint]
+        right = [block for block in group if block.x1 > midpoint]
+        if (
+            left
+            and right
+            and (
+                max(left[0].y0, right[0].y0)
+                < min(max(block.y1 for block in left), max(block.y1 for block in right))
+            )
+        ):
+            result.extend(left)
+            result.extend(right)
+        else:
+            result.extend(group)
+
+    return result
+
+
+def _merge_lines(lines: list[_TextBlock]) -> _TextBlock:
+    return _TextBlock(
+        x0=min(line.x0 for line in lines),
+        y0=min(line.y0 for line in lines),
+        x1=max(line.x1 for line in lines),
+        y1=max(line.y1 for line in lines),
+        text=" ".join(line.text for line in lines),
+    )
+
+
+def _page_paragraphs(page: pymupdf.Page) -> list[PaperParagraph]:
+    midpoint = page.cropbox.width / 2
+    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    blocks: list[_TextBlock] = []
+
+    for block in page.get_text("dict", flags=flags)["blocks"]:
+        if block["type"] != 0:
+            continue
+
+        lines = []
+        for line in block["lines"]:
+            text = clean_text("".join(span["text"] for span in line["spans"]))
+            if text:
+                lines.append(_TextBlock(*line["bbox"], text))
+
+        if not lines:
+            continue
+
+        left = [line for line in lines if line.x1 <= midpoint]
+        right = [line for line in lines if line.x0 >= midpoint and line.x1 > midpoint]
+        if left and right and len(left) + len(right) == len(lines):
+            # A PDF text block can group lines from both columns.
+            blocks.extend((_merge_lines(left), _merge_lines(right)))
+        else:
+            blocks.append(_merge_lines(lines))
+
+    ordered = [
+        block
+        for block in _order_blocks(blocks, midpoint)
+        if any(char.isalnum() for char in block.text)
+    ]
+    return [
+        PaperParagraph(paragraph_index=index, text=block.text)
+        for index, block in enumerate(ordered)
+    ]
+
+
+def parse_paper_pdf(pdf_path: str | Path) -> PaperDocument:
+    """Extract PDF text while keeping each section index equal to its page index."""
+    path = Path(pdf_path)
+    pdf_bytes = path.read_bytes()
+
+    try:
+        document = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    except pymupdf.FileDataError as exc:
+        raise PaperPDFError(f"Cannot open PDF: {path.name}") from exc
+
+    with document:
+        if not document.is_pdf:
+            raise PaperPDFError(f"Not a PDF document: {path.name}")
+        if document.needs_pass:
+            raise PaperPDFError(f"PDF requires a password: {path.name}")
+
+        metadata = document.metadata or {}
+        title = clean_text(metadata.get("title")) or path.stem
+        sections: list[PaperSection] = []
+
+        for page_index, page in enumerate(document):
+            paragraphs = _page_paragraphs(page)
+            if paragraphs:
+                sections.append(
+                    PaperSection(
+                        section_index=page_index,
+                        section_name=f"Page {page_index + 1}",
+                        paragraphs=paragraphs,
+                    )
+                )
+
+    if not sections:
+        raise PaperPDFError(f"PDF has no extractable text: {path.name}")
+
+    return PaperDocument(
+        paper_id=f"pdf-{sha256(pdf_bytes).hexdigest()}",
+        title=title,
+        abstract="",
+        split="library",
+        sections=sections,
+    )
