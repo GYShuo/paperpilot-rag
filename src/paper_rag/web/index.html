@@ -88,7 +88,8 @@
   .paper span { overflow-wrap: anywhere; }
   .paper small { display: block; color: var(--muted); }
   .paper.disabled { color: var(--muted); cursor: default; }
-  .paper-actions { display: flex; gap: 8px; margin: -5px 0 5px 22px; font-size: 12px; }
+  .paper-actions { display: flex; flex-wrap: wrap; gap: 0 8px; margin: -5px 0 5px 22px; font-size: 12px; }
+  .paper-actions a { padding: 4px; }
   .archive-toggle { color: var(--muted); font-size: 13px; }
   .room { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
   .room-head { padding: 12px 24px; border-bottom: 1px solid var(--line); }
@@ -167,7 +168,7 @@
     </button>
     <p id="upload-note" class="feedback" role="status" hidden></p>
     <div id="import-jobs" class="import-list" aria-label="导入任务" hidden></div>
-    <input class="search" id="filter" type="search" placeholder="按标题查找论文" aria-label="按标题查找论文">
+    <input class="search" id="filter" type="search" placeholder="按标题或缩写查找论文" aria-label="按标题或缩写查找论文">
     <label class="archive-toggle"><input id="show-archived" type="checkbox"> 显示已归档论文</label>
     <div class="toolbar">
       <output id="count">已选 0 篇</output>
@@ -229,6 +230,15 @@
     return node;
   }
 
+  function paperPdfLink(paperId, label, page) {
+    const link = element("a", label);
+    link.href = `/papers/${encodeURIComponent(paperId)}/pdf`;
+    if (page) link.hash = `page=${encodeURIComponent(page)}`;
+    link.target = "_blank";
+    link.rel = "noopener";
+    return link;
+  }
+
   async function request(path, options) {
     const response = await fetch(path, options);
     const data = await response.json().catch(() => null);
@@ -269,13 +279,21 @@
     get("toggle-library").textContent = count ? `论文库 · ${count}` : "论文库";
   }
 
+  function matchesPaperTitle(title, query) {
+    const lowerTitle = title.toLowerCase();
+    if (lowerTitle.includes(query)) return true;
+    if (!/^[a-z]{2,}$/.test(query)) return false;
+    const words = lowerTitle.match(/[\p{L}\p{N}]+/gu) || [];
+    return words.map((word) => word[0]).join("").includes(query);
+  }
+
   function renderPapers() {
     const list = get("papers");
     const query = get("filter").value.trim().toLowerCase();
     const visible = state.papers.filter(
       (paper) => paper.status !== "archived" || get("show-archived").checked,
     );
-    const papers = visible.filter((paper) => paper.title.toLowerCase().includes(query));
+    const papers = visible.filter((paper) => matchesPaperTitle(paper.title, query));
     list.replaceChildren();
     if (state.listError) {
       list.append(element("p", state.listError, "feedback error"));
@@ -314,6 +332,9 @@
       const entry = element("div");
       entry.append(label);
       const actions = element("div", "", "paper-actions");
+      const pdfLink = paperPdfLink(paper.paper_id, "打开原文 ↗");
+      pdfLink.setAttribute("aria-label", `打开原文：${paper.title}`);
+      actions.append(pdfLink);
       if (paper.status === "archived") {
         actions.append(paperAction(paper, "恢复", "restore"));
       } else {
@@ -489,12 +510,8 @@
         element("p", citation.text || ""),
       );
       if (citation.paper_id) {
-        const link = element("a", page ? `打开 PDF 第 ${page} 页 ↗` : "打开 PDF ↗");
-        link.href = `/papers/${encodeURIComponent(citation.paper_id)}/pdf`;
-        if (page) link.hash = `page=${encodeURIComponent(page)}`;
-        link.target = "_blank";
-        link.rel = "noopener";
-        details.append(link);
+        const label = page ? `打开 PDF 第 ${page} 页 ↗` : "打开 PDF ↗";
+        details.append(paperPdfLink(citation.paper_id, label, page));
       }
       references.set(id, details);
       list.append(details);
