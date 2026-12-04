@@ -233,6 +233,20 @@
     const response = await fetch(path, options);
     const data = await response.json().catch(() => null);
     if (!response.ok) {
+      if (response.status === 429) {
+        const retryAfter = response.headers.get("Retry-After");
+        const now = Date.now();
+        const retryAt = /^\d{1,10}$/.test(retryAfter ?? "")
+          ? now + Number(retryAfter) * 1000
+          : Date.parse(retryAfter ?? "");
+        if (retryAt > now) {
+          const time = new Date(retryAt).toLocaleString("zh-CN", {
+            month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+            second: "2-digit", hour12: false,
+          });
+          throw new Error(`模型服务达到请求限额，${time} 后可重试。`);
+        }
+      }
       const detail = data?.detail;
       const message = Array.isArray(detail)
         ? detail.map((item) => item.msg).filter(Boolean).join("，")
