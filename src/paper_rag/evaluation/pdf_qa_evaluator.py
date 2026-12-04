@@ -226,7 +226,7 @@ def run_pending_cases(
         result = run_case(client, case, papers)
         pause_until = retry_deadline(result, datetime.now(UTC))
         yield result, pause_until
-        if pause_until is not None:
+        if result.get("http_status") == 429:
             break
 
 

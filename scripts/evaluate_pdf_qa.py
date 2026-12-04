@@ -214,10 +214,15 @@ def main() -> int:
                 f"{result['outcome']:13} {case_id:30} {result['seconds']:7.2f}s {detail}",
                 flush=True,
             )
+            if result.get("http_status") == 429:
+                if resume_after and resume_after > datetime.now(UTC):
+                    print(
+                        f"Rate limit active until {resume_after.astimezone().isoformat()}."
+                    )
+                else:
+                    print("Rate limited. Run with --resume when the provider is ready.")
 
     summary = summarize(list(records.values()))
-    if resume_after and resume_after > datetime.now(UTC):
-        print(f"Rate limit active until {resume_after.astimezone().isoformat()}.")
     print(
         f"{summary['pass']}/{len(cases)} passed. Report: {args.report}",
         flush=True,

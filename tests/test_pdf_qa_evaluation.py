@@ -124,13 +124,15 @@ def test_in_process_server_error_is_recorded(suite):
     assert "checks" not in result
 
 
-def test_pending_cases_skip_completed_and_stop_at_rate_limit(suite):
+@pytest.mark.parametrize("retry_after", ["45", None, "invalid"])
+def test_pending_cases_skip_completed_and_stop_at_rate_limit(suite, retry_after):
     completed, limited, later = suite.cases[:3]
     requests = []
 
     def rate_limit(request):
         requests.append(request)
-        return httpx.Response(429, headers={"Retry-After": "45"})
+        headers = {"Retry-After": retry_after} if retry_after is not None else {}
+        return httpx.Response(429, headers=headers)
 
     with httpx.Client(
         base_url="http://testserver", transport=httpx.MockTransport(rate_limit)
@@ -144,4 +146,4 @@ def test_pending_cases_skip_completed_and_stop_at_rate_limit(suite):
     result, pause_until = updates[0]
     assert result["id"] == limited.id
     assert result["error_code"] == "http_429"
-    assert pause_until is not None
+    assert (pause_until is not None) == (retry_after == "45")
