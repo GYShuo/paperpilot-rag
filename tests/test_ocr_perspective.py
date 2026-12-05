@@ -7,6 +7,7 @@ import pymupdf
 import pytest
 from PIL import Image, ImageDraw
 
+from paper_rag.data import local_ocr
 from paper_rag.data.ocr_preprocessing import prepare_raster
 from paper_rag.data.pdf_parser import parse_paper_pdf
 
@@ -106,6 +107,17 @@ def test_reads_phone_photo_table_and_highlights_its_original_row(
     tmp_path: Path, monkeypatch, view, ruled: bool
 ) -> None:
     monkeypatch.setenv("PAPERPILOT_OCR_LANGUAGES", "eng")
+    recognize = local_ocr._recognize
+    readings = []
+
+    def record_words(png, *, sparse):
+        words = recognize(png, sparse=sparse)
+        readings.append(
+            [(word.text, round(word.confidence), word.box) for word in words]
+        )
+        return words
+
+    monkeypatch.setattr(local_ocr, "_recognize", record_words)
     with pymupdf.open() as vector:
         page = vector.new_page(width=_SHEET_SIZE[0], height=_SHEET_SIZE[1])
         page.insert_text((40, 38), "Table 2: Claim labels", fontsize=16)
@@ -137,7 +149,7 @@ def test_reads_phone_photo_table_and_highlights_its_original_row(
     assert [row.text for row in rows] == [
         "Table 2: Claim labels\nFold: Dev | REFUTES: 124.75 | Total: 300",
         "Table 2: Claim labels\nFold: Test | REFUTES: 65.31 | Total: 198",
-    ]
+    ], readings
     first, second = (row.table_row_region for row in rows)
     assert first and first.quad and second and second.quad
 
