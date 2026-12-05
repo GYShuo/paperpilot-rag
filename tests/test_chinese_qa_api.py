@@ -797,3 +797,103 @@ def test_restored_library_serves_archived_paper_from_new_data_directory(
         assert archived[0]["status"] == "archived"
         assert recovered.get(f"/papers/{paper_id}/pdf").content == pdf
         assert recovered.post(f"/papers/{paper_id}/restore").json()["status"] == "ready"
+
+
+def test_ask_scopes_a_chinese_question_to_the_only_explicit_title(workspace):
+    client, encode_query, complete = workspace
+    title = "Non-Euclidean Portal Reset"
+    first, _ = upload_pdf(client, title, FIRST_EVIDENCE)
+    second, _ = upload_pdf(client, "Multi-user Reset Controller", SECOND_EVIDENCE)
+    complete.side_effect = [
+        model_response(query="number of study participants"),
+        model_response(
+            claims=[
+                {
+                    "text": "这篇论文有 28 名参与者。",
+                    "citations": [{"evidence_id": "E1", "quote": "28 participants"}],
+                }
+            ]
+        ),
+    ]
+    question = f"《{title}》有多少名参与者？只回答这篇。"
+
+    response = client.post(
+        "/ask", json={"question": question, "paper_ids": [second, first]}
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["paper_scope"] == [{"paper_id": first, "title": title}]
+    assert [citation["paper_id"] for citation in result["citations"]] == [first]
+    assert title not in complete.call_args_list[0].kwargs["messages"][1]["content"]
+    assert title in complete.call_args_list[1].kwargs["messages"][1]["content"]
+    encode_query.assert_called_once_with("number of study participants")
+
+
+def test_reading_history_is_opt_in_searchable_and_restored(
+    workspace, tmp_path, monkeypatch
+):
+    client, _, complete = workspace
+    paper_id, pdf = upload_pdf(client, "Portal Reset Study", FIRST_EVIDENCE)
+    complete.return_value = model_response(
+        claims=[
+            {
+                "text": "There were 28 participants.",
+                "citations": [{"evidence_id": "E1", "quote": "28 participants"}],
+            }
+        ]
+    )
+    payload = {"question": "How many people participated?", "paper_ids": [paper_id]}
+    assert client.post("/ask", json=payload).status_code == 200
+    assert client.get("/reading-history").json() == {"entries": [], "next_before": None}
+    first = client.post("/ask", json={**payload, "save_to_history": True}).json()
+    assert first["history_id"] is not None
+    assert (
+        client.post(
+            "/ask",
+            json={**payload, "question": "Who enrolled?", "save_to_history": True},
+        )
+        .raise_for_status()
+        .json()["history_id"]
+        > first["history_id"]
+    )
+
+    recent = client.get("/reading-history?limit=1").raise_for_status().json()
+    assert recent["entries"][0]["question"] == "Who enrolled?"
+    older = (
+        client.get(f"/reading-history?before={recent['next_before']}")
+        .raise_for_status()
+        .json()
+    )
+    assert older["next_before"] is None
+    assert [item["id"] for item in older["entries"]] == [first["history_id"]]
+    assert client.get("/reading-history?q=portal+reset").json()["entries"] == [
+        *recent["entries"],
+        *older["entries"],
+    ]
+    assert (
+        client.get("/reading-history?q=participated").json()["entries"]
+        == older["entries"]
+    )
+
+    client.post(f"/papers/{paper_id}/archive").raise_for_status()
+    backup = tmp_path / "history-backup"
+    restored = tmp_path / "restored-history"
+    backup_library(tmp_path / "library.db", backup)
+    restore_library(backup, restored)
+    monkeypatch.setenv("PAPERPILOT_DATA_DIR", str(restored))
+
+    with TestClient(
+        create_app(process_imports=False), base_url="http://other-workbench:8002"
+    ) as recovered:
+        [entry] = (
+            recovered.get("/reading-history?q=participated")
+            .raise_for_status()
+            .json()["entries"]
+        )
+        assert entry["result"]["paper_scope"] == [
+            {"paper_id": paper_id, "title": "Portal Reset Study"}
+        ]
+        [citation] = entry["result"]["citations"]
+        assert citation["source_url"] == f"/papers/{paper_id}/pdf#page=2"
+        assert recovered.get(citation["source_url"]).content == pdf

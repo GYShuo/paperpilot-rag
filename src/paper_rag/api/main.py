@@ -5,10 +5,13 @@ from email.utils import format_datetime, parsedate_to_datetime
 from functools import cache
 from hashlib import file_digest, sha256
 from ipaddress import ip_address
+from logging import getLogger
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from threading import Event, Lock, Thread
 from time import perf_counter
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
@@ -19,6 +22,7 @@ from paper_rag.api.uploads import store_pdf
 from paper_rag.data.import_jobs import ImportJob, ImportJobs, ImportKind, ImportStatus
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
 from paper_rag.data.pdf_parser import PaperPDFError
+from paper_rag.data.reading_history import ReadingHistory
 from paper_rag.data.storage import storage_paths
 from paper_rag.generation.answer_parser import (
     AnswerValidationError,
@@ -35,6 +39,7 @@ from paper_rag.generation.token_counter import PromptTokenCounter
 from paper_rag.pipeline.import_worker import run_import_worker
 from paper_rag.pipeline.paper_comparison import compare_papers
 from paper_rag.pipeline.paper_importer import import_paper_pdf
+from paper_rag.pipeline.question_scope import exact_title_focus
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
 from paper_rag.retrieval.embedder import TextEmbedder
 from paper_rag.retrieval.library_retriever import load_library_retriever
@@ -42,6 +47,7 @@ from paper_rag.retrieval.paper_retriever import PaperRetriever
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 
 QA_ERROR_HEADER = "X-PaperPilot-Error"
+logger = getLogger(__name__)
 MAX_PDF_PAGES = 250
 MODEL_ERRORS: dict[ModelErrorCode, tuple[int, str]] = {
     "model_timeout": (504, "模型服务响应超时，请稍后重试。"),
@@ -104,6 +110,7 @@ class AskRequest(BaseModel):
 
     question: str = Field(min_length=1, max_length=4096)
     paper_ids: list[str] = Field(min_length=1, max_length=8)
+    save_to_history: bool = False
 
 
 class CitationResponse(BaseModel):
@@ -130,7 +137,7 @@ class ClaimResponse(BaseModel):
     citations: list[ClaimCitationResponse]
 
 
-class MissingPaperResponse(BaseModel):
+class PaperReference(BaseModel):
     paper_id: str
     title: str
 
@@ -145,8 +152,22 @@ class AskResponse(BaseModel):
     answer: str
     citations: list[CitationResponse]
     claims: list[ClaimResponse] | None = None
-    missing_papers: list[MissingPaperResponse] = Field(default_factory=list)
+    missing_papers: list[PaperReference] = Field(default_factory=list)
     model: ModelInfo | None = None
+    paper_scope: list[PaperReference] = Field(default_factory=list)
+    history_id: int | None = None
+
+
+class ReadingHistoryEntry(BaseModel):
+    id: int
+    created_at: str
+    question: str
+    result: AskResponse
+
+
+class ReadingHistoryPage(BaseModel):
+    entries: list[ReadingHistoryEntry]
+    next_before: int | None = None
 
 
 def model_info(config: LLMConfig) -> ModelInfo:
@@ -184,6 +205,7 @@ def create_app(
     upload_root = paths.uploads if upload_root is None else upload_root
     library = PaperLibrary(db_path)
     jobs = ImportJobs(db_path)
+    history = ReadingHistory(db_path)
     staging_lock = Lock()
     import_lock = Lock()
     embedder_init_lock = Lock()
@@ -407,11 +429,43 @@ def create_app(
             response.status_code = 200
         return UploadResponse(paper=paper_response(record), reused_index=reused)
 
+    @app.get("/reading-history")
+    def list_reading_history(
+        response: Response,
+        limit: Annotated[int, Query(ge=1, le=40)] = 12,
+        before: Annotated[int | None, Query(gt=0)] = None,
+        q: Annotated[str, Query(max_length=120)] = "",
+    ) -> ReadingHistoryPage:
+        records = history.list_recent(limit=limit + 1, before=before, query=q)
+        response.headers["Cache-Control"] = "no-store"
+        entries = [
+            ReadingHistoryEntry(
+                id=record.id,
+                created_at=record.created_at,
+                question=record.question,
+                result=AskResponse.model_validate_json(record.result_json),
+            )
+            for record in records[:limit]
+        ]
+        return ReadingHistoryPage(
+            entries=entries,
+            next_before=entries[-1].id if len(records) > limit else None,
+        )
+
     @app.post("/ask")
     def ask(payload: AskRequest, request: Request, response: Response) -> AskResponse:
         started = perf_counter()
         paper_ids = list(dict.fromkeys(payload.paper_ids))
         selected = get_papers(paper_ids)
+        retrieval_question = None
+        if len(selected) > 1 and (
+            focus := exact_title_focus(
+                payload.question, {record.paper_id: record.title for record in selected}
+            )
+        ):
+            focused_id, retrieval_question = focus
+            selected = [record for record in selected if record.paper_id == focused_id]
+            paper_ids = [focused_id]
         for record in selected:
             if record.status == "archived":
                 raise HTTPException(
@@ -471,6 +525,7 @@ def create_app(
                 ).answer(
                     paper_id=paper_ids[0],
                     question=payload.question,
+                    retrieval_question=retrieval_question,
                     cited_claims=True,
                 )
                 answer = result.answer
@@ -550,7 +605,7 @@ def create_app(
         response.headers["Server-Timing"] = ", ".join(
             f"{name};dur={seconds * 1000:.1f}" for name, seconds in timings.items()
         )
-        return AskResponse(
+        result = AskResponse(
             answerable=answer.answerable,
             answer=answer.answer,
             citations=citations,
@@ -570,10 +625,40 @@ def create_app(
                 for claim in answer.claims
             ],
             missing_papers=[
-                MissingPaperResponse(paper_id=paper_id, title=titles[paper_id])
+                PaperReference(paper_id=paper_id, title=titles[paper_id])
                 for paper_id in answer.missing_paper_ids
             ],
+            paper_scope=[
+                PaperReference(paper_id=record.paper_id, title=record.title)
+                for record in selected
+            ],
         )
+        if payload.save_to_history:
+            # Persist library-relative links so restoring on a different port
+            # or opening another local workspace still uses its own PDF route.
+            saved_citations = [
+                item.model_copy(
+                    update={
+                        "source_url": f"{urlsplit(item.source_url).path}#page={item.page_number}"
+                    }
+                )
+                for item in citations
+            ]
+            saved = result.model_copy(update={"citations": saved_citations})
+            search_text = "\n".join(
+                [
+                    payload.question,
+                    result.answer,
+                    *(paper.title for paper in result.paper_scope),
+                ]
+            )
+            try:
+                result.history_id = history.append(
+                    payload.question, saved.model_dump_json(), search_text
+                )
+            except SQLiteError:
+                logger.exception("Unable to save the reading history entry")
+        return result
 
     return app
 

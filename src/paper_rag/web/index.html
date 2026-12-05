@@ -98,6 +98,13 @@
   }
   .room-head h2 { font-size: 16px; }
   .model-status { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  #toggle-history { margin-left: auto; font-size: 13px; }
+  .history-filter {
+    display: flex; gap: 8px; padding: 10px 24px;
+    background: var(--paper); border-bottom: 1px solid var(--line);
+  }
+  .history-filter input { max-width: 430px; min-width: 0; }
+  .history-filter button { flex: none; }
   .mobile { display: none; }
   .thread { min-height: 0; flex: 1; overflow: auto; padding: 20px clamp(14px, 5vw, 56px); }
   .welcome {
@@ -110,6 +117,19 @@
   .examples { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 8px; }
   .examples .button { color: var(--green); font-size: 13px; font-weight: 500; }
   .messages { display: grid; gap: 17px; max-width: 760px; margin: 0 auto; }
+  .reading-exchange { display: grid; gap: 17px; }
+  #saved-messages:not(:empty):has(+ #messages:not(:empty)) { margin-bottom: 17px; }
+  .history-nav { max-width: 760px; margin: 0 auto; }
+  .history-nav:has(:not([hidden])) { margin-bottom: 12px; }
+  .reading-actions {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px;
+    margin-top: 10px; font-size: 13px;
+  }
+  .reading-actions time { color: var(--muted); margin-right: auto; font-variant-numeric: tabular-nums; }
+  .reading-actions .feedback { flex-basis: 100%; }
+  .history-nav .link-button:hover, #toggle-history:hover, .reading-actions .link-button:hover {
+    text-decoration: underline; text-underline-offset: .18em;
+  }
   .message {
     max-width: 100%; min-width: 0; padding: 13px 16px;
     background: var(--paper); border: 1px solid var(--line); border-radius: 14px;
@@ -157,7 +177,15 @@
     .library { max-height: 47dvh; border-right: 0; border-bottom: 1px solid var(--line); }
     .library:not(.open) { display: none; }
     .room { flex: 1; }
-    .room-head { padding: 9px 14px; }
+    .room-head {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas: "title action" "model action";
+      align-items: center; padding: 9px 14px;
+    }
+    .room-head h2 { grid-area: title; }
+    .room-head .model-status { grid-area: model; }
+    #toggle-history { grid-area: action; margin-left: 0; }
+    .history-filter { padding-inline: 14px; }
     .thread { padding-top: 14px; }
     .welcome img { width: min(165px, 60%); }
   }
@@ -194,8 +222,20 @@
     <div class="room-head">
       <h2>论文问答</h2>
       <p id="model-status" class="model-status" role="status" hidden></p>
+      <button class="link-button" id="toggle-history" type="button"
+        aria-expanded="false" aria-controls="history-form">查找历史</button>
     </div>
+    <form class="history-filter" id="history-form" role="search" aria-label="查找阅读历史" hidden>
+      <input class="search" id="history-query" type="search" maxlength="120"
+        placeholder="按问题、回答或论文标题查找" aria-label="按问题、回答或论文标题查找">
+      <button class="button" type="submit">搜索</button>
+    </form>
     <section class="thread" id="thread" aria-label="问答记录">
+      <div class="history-nav">
+        <p id="history-status" class="feedback" role="status" hidden></p>
+        <button id="history-retry" class="link-button" type="button" hidden>重试</button>
+        <button id="history-older" class="link-button" type="button" hidden>加载更早记录</button>
+      </div>
       <div class="welcome" id="welcome">
         <img id="art" src="/workspace/art.webp" width="784" height="520" alt="">
         <h1>今天想读懂什么？</h1>
@@ -209,10 +249,11 @@
             data-question="对比所选论文的实验设置，分别提供每篇论文的证据。">对比实验设置</button>
         </div>
       </div>
+      <div class="messages" id="saved-messages" aria-label="已保存的阅读记录"></div>
       <div class="messages" id="messages" role="log" aria-label="消息"></div>
     </section>
 
-    <div class="composer">
+    <div class="composer" id="composer">
       <form id="ask">
         <textarea id="question" rows="2" maxlength="4096" placeholder="输入你想了解的论文问题…" aria-label="输入问题"
           aria-describedby="scope"></textarea>
@@ -235,6 +276,11 @@
   };
   let importTimer;
   let importRefresh = 0;
+  let readingRequest = 0;
+  let readingBefore = null;
+  let readingQuery = "";
+  const liveHistoryIds = new Set();
+  const historyDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
   function element(tag, value, className) {
     const node = document.createElement(tag);
@@ -533,11 +579,16 @@
     thread.scrollTop += node.getBoundingClientRect().top - thread.getBoundingClientRect().top - 12;
   }
 
-  function message(speaker, text, className) {
-    get("welcome").hidden = true;
+  function messageCard(speaker, text, className) {
     const item = element("article", "", `message ${className}`);
     const body = element("div", text, "message-body");
     item.append(element("h3", speaker), body);
+    return { item, body };
+  }
+
+  function message(speaker, text, className) {
+    get("welcome").hidden = true;
+    const { item, body } = messageCard(speaker, text, className);
     get("messages").append(item);
     scrollTo(item);
     return { item, body };
@@ -621,6 +672,147 @@
     }
   }
 
+  function showPaperScope(node, papers) {
+    node.textContent = `检索范围 · ${papers.map(({ title }) => title).join("、")}`;
+  }
+
+  function downloadReading(question, result, date) {
+    const claims = result.claims?.length ? result.claims.map((claim) => {
+      const refs = claim.citations.map(({ evidence_id }) => `[${evidence_id}]`).join(" ");
+      return `${claim.text} ${refs}`;
+    }).join("\n\n") : result.answerable ? result.answer : "证据不足，无法回答。";
+    const lines = [
+      "# 阅读记录", "", historyDate.format(date), "", "## 问题", "", question, "",
+      `检索范围 · ${result.paper_scope.map((paper) => paper.title).join("、")}`, "",
+      "## 回答", "", claims,
+    ];
+    if (result.citations?.length) lines.push("", "## 原文引用");
+    for (const citation of result.citations || []) {
+      const url = new URL(citation.location_url || citation.source_url, window.location.href);
+      const title = citation.paper_title.replace(/[\[\]\\]/g, "\\$&");
+      const label = [citation.evidence_id, title, `第 ${citation.page_number} 页`,
+        citation.ocr && "OCR 转录"].filter(Boolean).join(" · ");
+      lines.push("", `[${label}](<${url.href}>)`, "");
+      lines.push(...citation.text.split("\n").map((text) => `> ${text}`));
+    }
+    const link = element("a");
+    link.href = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/markdown;charset=utf-8" }));
+    link.download = `paperpilot-${date.toISOString().slice(0, 10)}.md`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }
+
+  function addReadingActions(item, question, result, date, saveFailed = false) {
+    const actions = element("div", "", "reading-actions");
+    const stamp = element("time", historyDate.format(date));
+    stamp.dateTime = date.toISOString();
+    const reuse = element("button", "沿用论文", "link-button");
+    reuse.type = "button";
+    const notice = element("p", saveFailed ? "这条问答未能保存，可先导出 Markdown。" : "", "feedback");
+    notice.hidden = !saveFailed;
+    notice.setAttribute("role", "status");
+    reuse.addEventListener("click", () => {
+      const ids = result.paper_scope.map(({ paper_id }) => paper_id);
+      const ready = new Set(state.papers.filter((paper) => paper.status === "ready").map((paper) => paper.paper_id));
+      if (!ids.length || ids.some((id) => !ready.has(id))) {
+        notice.textContent = !state.loaded && !state.listError
+          ? "论文库正在加载，请稍后再试。"
+          : "有论文已归档或索引不可用，请在论文库中恢复后再沿用。";
+        notice.hidden = false;
+        return;
+      }
+      state.selected = new Set(ids);
+      get("filter").value = "";
+      renderPapers();
+      if (!get("history-form").hidden) toggleHistory(false);
+      get("question").focus();
+    });
+    const exportButton = element("button", "导出 Markdown", "link-button");
+    exportButton.type = "button";
+    exportButton.addEventListener("click", () => downloadReading(question, result, date));
+    actions.append(stamp, reuse, exportButton, notice);
+    if (result.model) item.append(element("p", describeModel(result.model), "question-papers"));
+    item.append(actions);
+  }
+
+  function renderReading(entry) {
+    const exchange = element("div", "", "reading-exchange");
+    exchange.dataset.readingId = entry.id;
+    const question = messageCard("你", entry.question, "user").item;
+    const scope = element("p", "", "question-papers");
+    showPaperScope(scope, entry.result.paper_scope);
+    question.append(scope);
+    const { item, body } = messageCard("PaperPilot", "", "assistant");
+    showAnswer(item, body, entry.result);
+    addReadingActions(item, entry.question, entry.result, new Date(entry.created_at));
+    exchange.append(question, item);
+    return exchange;
+  }
+
+  async function loadReadingHistory({ older = false } = {}) {
+    const requestId = ++readingRequest;
+    const status = get("history-status");
+    const more = get("history-older");
+    const retry = get("history-retry");
+    const list = get("saved-messages");
+    const thread = get("thread");
+    const searching = !get("history-form").hidden;
+    const params = new URLSearchParams({ q: readingQuery });
+    if (older) params.set("before", readingBefore);
+    retry.hidden = true;
+    more.disabled = true;
+    status.hidden = false;
+    status.textContent = "正在加载阅读记录…";
+    status.classList.remove("error");
+    if (!older) {
+      list.replaceChildren();
+      more.hidden = true;
+      readingBefore = null;
+    }
+    try {
+      const page = await request(`/reading-history?${params}`);
+      if (requestId !== readingRequest) return;
+      const scrollHeight = thread.scrollHeight;
+      const entries = page.entries.filter((entry) => searching || !liveHistoryIds.has(entry.id));
+      list.prepend(...entries.reverse().map(renderReading));
+      readingBefore = page.next_before;
+      more.hidden = !readingBefore;
+      status.hidden = !searching || list.childElementCount > 0;
+      status.textContent = readingQuery ? "没有找到匹配的阅读记录。" : "还没有阅读记录。";
+      get("welcome").hidden = searching || list.childElementCount > 0 || get("messages").childElementCount > 0;
+      if (older) thread.scrollTop += thread.scrollHeight - scrollHeight;
+      else if (searching) thread.scrollTop = 0;
+      else if (list.lastElementChild && !get("messages").childElementCount) scrollTo(list.lastElementChild);
+    } catch (error) {
+      if (requestId !== readingRequest) return;
+      status.textContent = "阅读记录加载失败。";
+      status.classList.add("error");
+      retry.hidden = false;
+      retry.onclick = () => loadReadingHistory({ older });
+    } finally {
+      if (requestId === readingRequest) more.disabled = false;
+    }
+  }
+
+  function toggleHistory(open) {
+    const toggle = get("toggle-history");
+    get("history-form").hidden = !open;
+    get("composer").hidden = open;
+    get("messages").hidden = open;
+    get("welcome").hidden = true;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.textContent = open ? "返回问答" : "查找历史";
+    readingQuery = "";
+    get("history-query").value = "";
+    if (open) {
+      if (compact.matches) showLibrary(false);
+      get("history-query").focus();
+    }
+    void loadReadingHistory();
+  }
+
   function referenceButton(id, details) {
     const label = `[${id}]`;
     if (!details) return label;
@@ -641,6 +833,9 @@
   }
 
   const compact = matchMedia("(max-width: 740px)");
+  compact.addEventListener("change", (event) => {
+    if (event.matches) showLibrary(false);
+  });
   get("toggle-library").addEventListener("click", () => {
     showLibrary(!get("library").classList.contains("open"));
   });
@@ -676,6 +871,15 @@
   });
 
   const questionInput = get("question");
+  get("toggle-history").addEventListener("click", () => toggleHistory(get("history-form").hidden));
+  get("history-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    readingQuery = get("history-query").value.trim();
+    void loadReadingHistory();
+  });
+  get("history-older").addEventListener("click", () => {
+    if (readingBefore) void loadReadingHistory({ older: true });
+  });
   for (const button of document.querySelectorAll("[data-question]")) {
     button.addEventListener("click", () => {
       questionInput.value = button.dataset.question;
@@ -698,22 +902,30 @@
     const paperIds = selectedPapers.map((paper) => paper.paper_id);
     state.asking = true;
     questionInput.value = "";
+    if (!get("history-form").hidden) toggleHistory(false);
     syncSelection();
     if (compact.matches) showLibrary(false);
     const { item: questionItem } = message("你", question, "user");
-    const titles = selectedPapers.map((paper) => paper.title);
-    questionItem.append(element("p", `检索范围 · ${titles.join("、")}`, "question-papers"));
+    const scope = element("p", "", "question-papers");
+    showPaperScope(scope, selectedPapers);
+    questionItem.append(scope);
     const { item, body } = message("PaperPilot", `正在检索 ${paperIds.length} 篇论文…`, "assistant");
     try {
       const result = await request("/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, paper_ids: paperIds }),
+        body: JSON.stringify({ question, paper_ids: paperIds, save_to_history: true }),
       });
+      if (result.history_id) {
+        liveHistoryIds.add(result.history_id);
+        if (get("history-form").hidden) {
+          get("saved-messages").querySelector(`[data-reading-id="${result.history_id}"]`)?.remove();
+        }
+      }
+      showPaperScope(scope, result.paper_scope);
       showAnswer(item, body, result);
+      addReadingActions(item, question, result, new Date(), !result.history_id);
       if (result.model) {
-        const name = element("p", describeModel(result.model), "question-papers");
-        item.append(name);
         showModel(result.model);
       }
     } catch (error) {
@@ -733,6 +945,7 @@
   void refreshModel();
   void refreshPapers();
   void refreshImports();
+  void loadReadingHistory();
 </script>
 </body>
 </html>

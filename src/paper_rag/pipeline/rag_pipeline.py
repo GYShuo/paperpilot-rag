@@ -141,6 +141,7 @@ class RAGPipeline:
         mode: RetrievalMode = "hybrid",
         *,
         cited_claims: bool = False,
+        retrieval_question: str | None = None,
     ) -> RAGResult:
         """Answer a question using retrieved evidence from one paper."""
 
@@ -153,7 +154,7 @@ class RAGPipeline:
 
         retrieval_start = perf_counter()
 
-        query = english_retrieval_query(question, self.llm_client)
+        query = english_retrieval_query(retrieval_question or question, self.llm_client)
         ranked_results = self.retriever.retrieve(
             paper_id=paper_id,
             question=query,
