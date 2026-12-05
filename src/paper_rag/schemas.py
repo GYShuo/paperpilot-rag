@@ -1,20 +1,35 @@
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
 
+_PageCoordinate = Annotated[float, Field(ge=0, le=1)]
+_PagePoint = tuple[_PageCoordinate, _PageCoordinate]
+
 
 class PageRegion(BaseModel):
-    """A rectangle in fractions of the displayed PDF page."""
+    """Bounds and optional clockwise corners in fractions of the displayed page."""
 
     left: float = Field(ge=0, lt=1)
     top: float = Field(ge=0, lt=1)
     right: float = Field(gt=0, le=1)
     bottom: float = Field(gt=0, le=1)
+    quad: tuple[_PagePoint, _PagePoint, _PagePoint, _PagePoint] | None = None
 
     @model_validator(mode="after")
     def validate_order(self) -> Self:
         if self.left >= self.right or self.top >= self.bottom:
             raise ValueError("A page region must have positive width and height.")
+        if self.quad is not None:
+            if any(
+                not (self.left <= x <= self.right and self.top <= y <= self.bottom)
+                for x, y in self.quad
+            ):
+                raise ValueError("The corners must be inside the page region.")
+            for i, (ax, ay) in enumerate(self.quad):
+                bx, by = self.quad[(i + 1) % 4]
+                cx, cy = self.quad[(i + 2) % 4]
+                if (bx - ax) * (cy - by) - (by - ay) * (cx - bx) <= 0:
+                    raise ValueError("The corners must form a clockwise quadrilateral.")
         return self
 
 

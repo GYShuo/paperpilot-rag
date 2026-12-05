@@ -354,10 +354,11 @@ def create_app(
         request: Request,
         page: Annotated[int, Query(ge=1, le=MAX_PDF_PAGES)],
         box: Annotated[str, Query(max_length=120)],
+        quad: Annotated[str | None, Query(max_length=200)] = None,
     ) -> HTMLResponse:
         record = get_papers([paper_id])[0]
         try:
-            region = parse_page_region(box)
+            region = parse_page_region(box, quad)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="表格行坐标无效。") from exc
         try:
@@ -519,6 +520,12 @@ def create_app(
                         map(str, (region.left, region.top, region.right, region.bottom))
                     ),
                 )
+                if region.quad is not None:
+                    location = location.include_query_params(
+                        quad=",".join(
+                            str(coord) for point in region.quad for coord in point
+                        )
+                    )
                 location_url = f"{location.path}?{location.query}"
             citations.append(
                 CitationResponse(

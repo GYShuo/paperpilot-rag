@@ -172,6 +172,20 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(workspace):
     assert (
         client.get(str(url.copy_merge_params({"box": "nan,0,1,1"}))).status_code == 422
     )
+    left, top, right, bottom = map(float, url.params["box"].split(","))
+    skew = (bottom - top) * 0.15
+    quad = (left, top + skew, right, top, right, bottom - skew, left, bottom)
+    tilted = client.get(str(url.copy_merge_params({"quad": ",".join(map(str, quad))})))
+    assert tilted.status_code == 200
+    assert (
+        "clip-path: polygon(0.0000% 15.0000%, 100.0000% 0.0000%, 100.0000% 85.0000%, 0.0000% 100.0000%);"
+        in tilted.text
+    )
+    crossed = (*quad[:2], *quad[4:6], *quad[2:4], *quad[6:])
+    invalid = client.get(
+        str(url.copy_merge_params({"quad": ",".join(map(str, crossed))}))
+    )
+    assert invalid.status_code == 422
 
 
 def test_location_marker_covers_the_requested_region_of_a_rotated_pdf():

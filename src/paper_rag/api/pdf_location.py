@@ -15,12 +15,32 @@ def _template() -> Template:
     return Template(path.read_text(encoding="utf-8"))
 
 
-def parse_page_region(value: str) -> PageRegion:
+def parse_page_region(value: str, quad: str | None = None) -> PageRegion:
     keys = ("left", "top", "right", "bottom")
     coordinates = value.split(",")
     if len(coordinates) != len(keys):
         raise ValueError("Expected four page coordinates.")
-    return PageRegion.model_validate(dict(zip(keys, coordinates, strict=True)))
+    corners = None
+    if quad is not None:
+        flattened = quad.split(",")
+        if len(flattened) != 8:
+            raise ValueError("Expected four coordinate pairs.")
+        corners = list(zip(flattened[::2], flattened[1::2], strict=True))
+    return PageRegion.model_validate(
+        {**dict(zip(keys, coordinates, strict=True)), "quad": corners}
+    )
+
+
+def _clip_path(region: PageRegion) -> str:
+    if region.quad is None:
+        return "none"
+    width = region.right - region.left
+    height = region.bottom - region.top
+    corners = (
+        f"{100 * (x - region.left) / width:.4f}% {100 * (y - region.top) / height:.4f}%"
+        for x, y in region.quad
+    )
+    return f"polygon({', '.join(corners)})"
 
 
 def render_pdf_location(
@@ -56,4 +76,5 @@ def render_pdf_location(
         top=f"{100 * (mark.y0 - image.y) / image.height:.4f}%",
         mark_width=f"{100 * mark.width / image.width:.4f}%",
         mark_height=f"{100 * mark.height / image.height:.4f}%",
+        clip_path=_clip_path(region),
     )

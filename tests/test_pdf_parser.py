@@ -1,8 +1,11 @@
+from io import BytesIO
+from math import atan2, cos, degrees, radians, sin
 from pathlib import Path
 from shutil import which
 
 import pymupdf
 import pytest
+from PIL import Image, ImageFilter
 
 from paper_rag.data import local_ocr
 from paper_rag.data.pdf_parser import PaperPDFError, parse_paper_pdf
@@ -488,6 +491,122 @@ def test_reads_numbers_inside_table_cells_with_real_ocr(
     assert [p.text for p in section.paragraphs if p.kind == "table"] == [
         "Table 2: Claim labels\nFold: Dev | REFUTES: 124 | Total: 300",
         "Table 2: Claim labels\nFold: Test | REFUTES: 65 | Total: 198",
+    ]
+
+
+@pytest.mark.skipif(which("tesseract") is None, reason="requires local Tesseract")
+@pytest.mark.parametrize("tilt", [-4.5, 4.5])
+def test_ocr_reads_a_faint_skewed_scan_and_locates_the_line_on_the_source(
+    tmp_path: Path, monkeypatch, tilt: float
+) -> None:
+    monkeypatch.setenv("PAPERPILOT_OCR_LANGUAGES", "eng")
+    path = tmp_path / "skewed-scan.pdf"
+    width, height = 460, 300
+    with pymupdf.open() as document:
+        page = document.new_page(width=width, height=height)
+        page.insert_text((40, 38), "Table 2: Claim labels", fontsize=16)
+        for y in (68, 112, 156, 200):
+            page.draw_line((40, y), (420, y), width=1.2)
+        for x in (40, 170, 300, 420):
+            page.draw_line((x, 68), (x, 200), width=1.2)
+        for y, row in zip(
+            (95, 139, 183),
+            (
+                ("Fold", "REFUTES", "Total"),
+                ("Dev", "124", "300"),
+                ("Test", "65", "198"),
+            ),
+            strict=True,
+        ):
+            for x, value in zip((52, 182, 312), row, strict=True):
+                page.insert_text((x, y), value, fontsize=16)
+        raster = page.get_pixmap(colorspace=pymupdf.csGRAY)
+    original = Image.frombytes("L", (width, height), raster.samples)
+    faint = original.filter(ImageFilter.GaussianBlur(0.6)).point(
+        lambda value: 145 + value * 90 / 255
+    )
+    skewed = faint.rotate(tilt, resample=Image.Resampling.BICUBIC, fillcolor=235)
+    png = BytesIO()
+    skewed.save(png, format="PNG")
+    with pymupdf.open() as scan:
+        page = scan.new_page(width=width, height=height)
+        page.insert_image(page.rect, stream=png.getvalue())
+        scan.save(path)
+
+    (section,) = parse_paper_pdf(path).sections
+    dev = next(
+        p for p in section.paragraphs if p.kind == "table" and "Fold: Dev" in p.text
+    )
+    assert dev.text.splitlines()[-1] == "Fold: Dev | REFUTES: 124 | Total: 300"
+    region = dev.table_row_region
+    assert region is not None and region.quad is not None
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = region.quad
+    assert degrees(atan2((y1 - y0) * height, (x1 - x0) * width)) == pytest.approx(
+        -tilt, abs=0.5
+    )
+    angle = radians(tilt)
+    number_x = (
+        width / 2 + cos(angle) * (192 - width / 2) + sin(angle) * (132 - height / 2)
+    )
+    number_y = (
+        height / 2 - sin(angle) * (192 - width / 2) + cos(angle) * (132 - height / 2)
+    )
+    x = number_x / width
+    upper = y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    lower = y3 + (y2 - y3) * (x - x3) / (x2 - x3)
+    assert upper < number_y / height < lower < (number_y + 44 * cos(angle)) / height
+
+
+def test_contrast_enhancement_keeps_only_matching_numbers_in_the_same_position() -> (
+    None
+):
+    def word(text, x, y):
+        return local_ocr._Word(text, (x, y, x + 20, y + 12), ("1", "1", "1"), 92)
+
+    enhanced = [
+        word("Dev", 5, 15),
+        word("124", 40, 15),
+        word("32.80", 100, 15),
+        word("198", 140, 15),
+    ]
+    original = [word("124", 42, 15), word("32.08", 100, 15), word("198", 140, 45)]
+
+    checked = local_ocr._require_numeric_agreement(enhanced, original)
+
+    assert [w.text for w in checked if w.confidence >= 75] == ["Dev", "124"]
+
+
+@pytest.mark.parametrize("damaged_value", ["7,97", "7.97"])
+def test_an_uncertain_ocr_cell_does_not_break_the_geometry_of_other_rows(
+    monkeypatch, damaged_value: str
+) -> None:
+    words = []
+    for y, values in (
+        (24, ("Fold", "REFUTES", "Total")),
+        (49, ("Train", "332", "809")),
+        (74, ("Blurred", damaged_value, "300")),
+        (99, ("Test", "65", "198")),
+    ):
+        for x, value in zip((35, 110, 190), values, strict=True):
+            confidence = 0 if y == 74 and x == 110 else 95
+            # The poorly segmented label also overlaps the following row's box.
+            half_height = 22 if y == 74 and x == 35 else 5
+            words.append(
+                local_ocr._Word(
+                    value,
+                    (x, y - half_height, x + 23, y + half_height),
+                    (str(y), "1", "1"),
+                    confidence,
+                )
+            )
+    monkeypatch.setattr(local_ocr, "_recognize", lambda *args, **kwargs: words)
+    with pymupdf.open() as document:
+        page = document.new_page(width=65, height=29)
+        paragraphs = local_ocr.recognize_raster_page(page)
+
+    assert [p.text for p in paragraphs if p.kind == "table"] == [
+        "Fold: Train | REFUTES: 332 | Total: 809",
+        "Fold: Test | REFUTES: 65 | Total: 198",
     ]
 
 

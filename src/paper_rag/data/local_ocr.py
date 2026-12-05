@@ -15,13 +15,14 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from paper_rag.data.normalizer import clean_text
+from paper_rag.data.ocr_preprocessing import prepare_raster
 from paper_rag.data.pdf_tables import (
     find_table_caption,
     format_table_row,
     is_table_number,
     valid_table_headers,
 )
-from paper_rag.schemas import PageRegion, PaperParagraph
+from paper_rag.schemas import PaperParagraph
 
 _MIN_CONFIDENCE = 75
 _MAX_RENDER_EDGE = 2400
@@ -129,7 +130,9 @@ def _stroke_centers(indices: NDArray[np.intp]) -> tuple[int, ...]:
     )
 
 
-def _horizontal_rules(dark: NDArray[np.bool_]) -> list[_Grid]:
+def _horizontal_rules(
+    dark: NDArray[np.bool_], *, edge_tolerance: int = 0
+) -> list[_Grid]:
     raster_width = dark.shape[1]
     min_rule = max(48, raster_width // 12)
     horizontal = defaultdict(list)
@@ -138,21 +141,41 @@ def _horizontal_rules(dark: NDArray[np.bool_]) -> list[_Grid]:
         for left, right in zip(edges[::2], edges[1::2], strict=True):
             if right - left >= min_rule:
                 horizontal[left, right].append(y)
+    if edge_tolerance:
+        # A rotated stroke can have slightly different endpoints on each
+        # raster line after resampling.
+        groups = {}
+        for (left, right), strokes in sorted(
+            horizontal.items(), key=lambda item: item[0][1] - item[0][0], reverse=True
+        ):
+            edge = next(
+                (
+                    (a, b)
+                    for a, b in groups
+                    if abs(a - left) <= edge_tolerance
+                    and abs(b - right) <= edge_tolerance
+                ),
+                (left, right),
+            )
+            groups.setdefault(edge, []).extend(strokes)
+        horizontal = groups
     ranges = []
     for (left, right), strokes in horizontal.items():
-        if len(strokes) >= 3 and len(rows := _stroke_centers(np.asarray(strokes))) >= 3:
+        if len(strokes) >= 3 and len(rows := _stroke_centers(np.unique(strokes))) >= 3:
             ranges.append(_Grid((int(left), int(right - 1)), rows))
     return ranges
 
 
-def _grids(dark: NDArray[np.bool_], ranges: list[_Grid]) -> list[_Grid]:
+def _grids(
+    dark: NDArray[np.bool_], ranges: list[_Grid], *, edge_tolerance: int = 3
+) -> list[_Grid]:
     """Find continuous vertical rules that meet the horizontal rules."""
     raster_width = dark.shape[1]
     grids = set()
     for region in ranges:
         left, right = region.columns
-        x0 = max(0, left - 2)
-        x1 = min(raster_width, right + 3)
+        x0 = max(0, left - edge_tolerance + 1)
+        x1 = min(raster_width, right + edge_tolerance)
         columns = ()
         band = []
         for top, bottom in pairwise(region.rows):
@@ -162,8 +185,8 @@ def _grids(dark: NDArray[np.bool_], ranges: list[_Grid]) -> list[_Grid]:
             valid = (
                 bottom - top >= 12
                 and 3 <= len(edges) <= 32
-                and abs(left - edges[0]) <= 3
-                and abs(right - edges[-1]) <= 3
+                and abs(left - edges[0]) <= edge_tolerance
+                and abs(right - edges[-1]) <= edge_tolerance
                 and min(np.diff(edges)) >= 12
             )
             if not valid or edges != columns:
@@ -187,11 +210,10 @@ def _words_text(words: list[_Word]) -> str:
 
 
 def _without_grid_rules(
-    pixels: NDArray[np.uint8], grids: list[_Grid], horizontal: list[_Grid]
+    pixels: NDArray[np.uint8], grids: list[_Grid], horizontal: list[_Grid], pad: int
 ) -> bytes:
     """Erase only the detected rules in the OCR input, preserving original pixels."""
     cleaned = pixels.copy()
-    pad = 4
     for grid in [*grids, *horizontal]:
         left, _, right, _ = grid.box
         for y in grid.rows:
@@ -208,6 +230,44 @@ def _without_grid_rules(
     return pymupdf.Pixmap(
         pymupdf.csGRAY, width, height, cleaned.tobytes(), False
     ).tobytes("png")
+
+
+def _ocr_png(
+    image: Image.Image, grids: list[_Grid], horizontal: list[_Grid], pad: int
+) -> bytes:
+    if grids or horizontal:
+        return _without_grid_rules(np.asarray(image), grids, horizontal, pad)
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _require_numeric_agreement(
+    words: list[_Word], original: list[_Word]
+) -> list[_Word]:
+    matches = defaultdict(list)
+    for word in original:
+        if word.confidence >= 50:
+            matches[word.text].append(word.center)
+    checked = []
+    for word in words:
+        left, top, right, bottom = word.box
+        if any(char.isdecimal() for char in word.text) and not any(
+            left <= x <= right and top <= y <= bottom for x, y in matches[word.text]
+        ):
+            word = replace(word, confidence=0)
+        checked.append(word)
+    return checked
+
+
+def _check_enhanced_words(
+    words: list[_Word], comparison: bytes, *, sparse: bool
+) -> list[_Word]:
+    try:
+        original = _recognize(comparison, sparse=sparse)
+    except OCRError:
+        original = []
+    return _require_numeric_agreement(words, original)
 
 
 def _confirm_table_words(
@@ -329,14 +389,41 @@ class _NumericRow:
     def words(self) -> list[_Word]:
         return [*self.label, *self.cells]
 
+    @property
+    def trusted(self) -> bool:
+        return all(word.confidence >= _MIN_CONFIDENCE for word in self.words)
+
+    @property
+    def vertical_bounds(self) -> tuple[int, int]:
+        if self.trusted:
+            return min(word.box[1] for word in self.words), max(
+                word.box[3] for word in self.words
+            )
+        # Uncertain glyph boxes can overlap other rows. Only their typical
+        # numeric baseline contributes to the layout, never their values.
+        return (
+            round(median(word.box[1] for word in self.cells)),
+            round(median(word.box[3] for word in self.cells)),
+        )
+
+
+def _has_numeric_layout(word: _Word) -> bool:
+    text = word.text
+    return (
+        is_table_number(text)
+        or text in {"-", "–", "—"}
+        or (
+            word.confidence < _MIN_CONFIDENCE
+            and any(char.isdecimal() for char in text)
+            and all(char.isdecimal() or char in ",.:+-%−" for char in text)
+        )
+    )
+
 
 def _numeric_row(words: list[_Word]) -> _NumericRow | None:
     ordered = sorted(words, key=lambda word: word.center[0])
     split = len(ordered)
-    while split and (
-        is_table_number(ordered[split - 1].text)
-        or ordered[split - 1].text in {"-", "–", "—"}
-    ):
+    while split and _has_numeric_layout(ordered[split - 1]):
         split -= 1
     if (
         not 2 <= len(ordered) - split <= 31
@@ -467,13 +554,7 @@ def _layout_headers(
 def _grid_from_text(
     above: list[list[_Word]], body: list[_NumericRow], width: int, height: int
 ) -> _Grid | None:
-    if (
-        sum(
-            all(word.confidence >= _MIN_CONFIDENCE for word in row.words)
-            for row in body
-        )
-        < 2
-    ):
+    if sum(row.trusted for row in body) < 2:
         return None
     digits = list(zip(*(row.cells for row in body), strict=True))
     spans = [
@@ -499,10 +580,7 @@ def _grid_from_text(
     if not heading:
         return None
     headers, header_words = heading
-    row_boxes = [
-        (min(w.box[1] for w in row.words), max(w.box[3] for w in row.words))
-        for row in body
-    ]
+    row_boxes = [row.vertical_bounds for row in body]
     if any(a >= b for (_, a), (b, _) in pairwise(row_boxes)):
         return None
     header_bottom = max(word.box[3] for word in header_words)
@@ -563,35 +641,39 @@ def recognize_raster_page(page: pymupdf.Page) -> list[PaperParagraph]:
     image = page.get_pixmap(
         matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, annots=False
     )
-    pixels = np.frombuffer(image.samples, dtype=np.uint8).reshape(
-        image.height, image.width
+    raster = prepare_raster(
+        Image.frombytes("L", (image.width, image.height), image.samples)
     )
-    dark = pixels < 110
-    ranges = _horizontal_rules(dark)
-    grids = _grids(dark, ranges)
+    width, height = raster.image.size
+    dark = np.asarray(raster.image) < 110
+    ranges = _horizontal_rules(dark, edge_tolerance=6 if raster.angle else 0)
+    grids = _grids(dark, ranges, edge_tolerance=6 if raster.angle else 3)
     horizontal = [
         region for region in ranges if not any(region.overlaps(grid) for grid in grids)
     ]
-    png = (
-        _without_grid_rules(pixels, grids, horizontal)
-        if ranges
-        else image.tobytes("png")
-    )
+    padding = 6 if raster.angle else 4
+    png = _ocr_png(raster.image, grids, horizontal, padding)
     words = _recognize(png, sparse=bool(ranges))
     if ranges:
-        words = _confirm_table_words(png, words, ranges, image.width, image.height)
+        words = _confirm_table_words(png, words, ranges, width, height)
+    comparison = None
+    if raster.comparison is not None:
+        comparison = _ocr_png(raster.comparison, grids, horizontal, padding)
+        words = _check_enhanced_words(words, comparison, sparse=bool(ranges))
     for region in sorted(horizontal, key=lambda item: (item.rows[0], item.columns[0])):
         if not any(region.overlaps(grid) for grid in grids):
             inferred = _aligned_number_grid(region, words)
             if inferred:
                 grids.append(inferred)
-    inferred = _text_grids(words, image.width, image.height)
+    inferred = _text_grids(words, width, height)
     if not ranges and not inferred and sum(is_table_number(w.text) for w in words) >= 4:
         try:
             sparse_words = _recognize(png, sparse=True)
         except OCRError:
             sparse_words = []
-        inferred = _text_grids(sparse_words, image.width, image.height)
+        if comparison is not None and sparse_words:
+            sparse_words = _check_enhanced_words(sparse_words, comparison, sparse=True)
+        inferred = _text_grids(sparse_words, width, height)
         if inferred:
             words = sparse_words
     for grid in inferred:
@@ -637,11 +719,8 @@ def recognize_raster_page(page: pymupdf.Page) -> list[PaperParagraph]:
                     paragraph_index=len(paragraphs),
                     text=f"{caption.text}\n{text}" if caption else text,
                     kind="table",
-                    table_row_region=PageRegion(
-                        left=grid.columns[0] / image.width,
-                        top=top / image.height,
-                        right=grid.columns[-1] / image.width,
-                        bottom=bottom / image.height,
+                    table_row_region=raster.row_region(
+                        grid.columns[0], top, grid.columns[-1], bottom
                     ),
                 )
             )
