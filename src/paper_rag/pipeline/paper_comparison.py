@@ -8,6 +8,7 @@ from paper_rag.generation.answer_parser import (
     AnswerValidationError,
     NumericEvidenceError,
     ValidatedAnswer,
+    numeric_values,
     parse_answer,
     parse_claims,
 )
@@ -128,18 +129,24 @@ def compare_papers(
         return answer
 
     # A small local model can omit a paper when the prompt has many passages.
-    # Retry once with the highest-ranked passages from each paper already retrieved.
+    # Retry with the highest-ranked passages, then ask for exact quotes if needed.
     focus_size = 2 * len(paper_titles)
     if local_claims and len(candidates) > focus_size:
-        focused_prompt = prepare_comparison(candidates[:focus_size])
-        focused = focused_prompt.packed_context
-        if (
-            focused.text != packed.text
-            and {block.chunk.paper_id for block in focused.selected} == required_papers
-        ):
-            generation = llm_client.generate_json(focused_prompt.messages)
-            revised = parse(generation.data, focused)
-            if covers_all_papers(revised):
-                return revised
+        priorities = (False, True) if numeric_values(answer.answer) else (False,)
+        for prioritize_numeric_evidence in priorities:
+            focused_prompt = prepare_comparison(
+                candidates[:focus_size],
+                prioritize_numeric_evidence=prioritize_numeric_evidence,
+            )
+            focused = focused_prompt.packed_context
+            if (
+                focused.text != packed.text
+                and {block.chunk.paper_id for block in focused.selected}
+                == required_papers
+            ):
+                generation = llm_client.generate_json(focused_prompt.messages)
+                revised = parse(generation.data, focused)
+                if covers_all_papers(revised):
+                    return revised
 
     raise AnswerValidationError("A comparison must cite each selected paper.")

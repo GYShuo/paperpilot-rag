@@ -82,6 +82,12 @@ COMPARISON_INSTRUCTIONS = (
     "the unanswerable response."
 )
 
+PER_PAPER_CLAIMS = (
+    " When giving a separate result for each paper, write one claim per paper. "
+    "Start that claim with the paper's name, dataset name, or recognizable short title. "
+    "Cite only evidence from that paper for its result."
+)
+
 
 @dataclass(frozen=True)
 class PreparedPrompt:
@@ -142,6 +148,8 @@ def prepare_prompt(
         system_prompt = CHINESE_SYSTEM_PROMPT if chinese else SYSTEM_PROMPT
     if paper_titles is not None:
         system_prompt += COMPARISON_INSTRUCTIONS
+        if cited_claims:
+            system_prompt += PER_PAPER_CLAIMS
 
     fixed_tokens = count_tokens(system_prompt) + message_overhead_tokens
 

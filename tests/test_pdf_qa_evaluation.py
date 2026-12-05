@@ -30,9 +30,19 @@ def test_reference_excerpts_match_bundled_pdfs(suite):
 
 
 def mock_comparison_response(case, suite):
+    statements = ["第一篇共有28人，男女比14:14。", "第二篇共有28人，男女比19:9。"]
     return {
         "answerable": True,
-        "answer": "第一篇共有28人，男女比14:14。[E1] 第二篇共有28人，男女比19:9。[E2]",
+        "answer": "\n".join(statements),
+        "claims": [
+            {
+                "text": text,
+                "citations": [{"evidence_id": f"E{index}", "quote": item.quote}],
+            }
+            for index, (text, item) in enumerate(
+                zip(statements, case.evidence, strict=True), start=1
+            )
+        ],
         "citations": [
             {
                 "evidence_id": f"E{index}",
@@ -56,18 +66,26 @@ def test_comparison_checks_facts_excerpts_and_links(suite, mismatch):
     case = next(case for case in suite.cases if case.id == "compare-demographics")
     answer = mock_comparison_response(case, suite)
     expected = "pass"
-    failed_check = None
+    failed_checks = set()
     if mismatch == "fact":
         answer["answer"] = answer["answer"].replace("19:9", "20:8")
-        expected, failed_check = "check_failed", "key_facts"
+        answer["claims"][1]["text"] = answer["claims"][1]["text"].replace(
+            "19:9", "20:8"
+        )
+        expected, failed_checks = "check_failed", {"key_facts", "paper_attribution"}
     elif mismatch == "excerpts":
-        answer["citations"][1]["text"] = "We needed a sample size of 28 participants."
-        expected, failed_check = "check_failed", "reference_excerpts"
+        wrong_quote = "We needed a sample size of 28 participants."
+        answer["citations"][1]["text"] = wrong_quote
+        answer["claims"][1]["citations"][0]["quote"] = wrong_quote
+        expected, failed_checks = (
+            "check_failed",
+            {"reference_excerpts", "paper_attribution"},
+        )
     elif mismatch == "link":
         answer["citations"][1]["source_url"] = answer["citations"][1][
             "source_url"
         ].replace("#page=7", "#page=8")
-        expected, failed_check = "check_failed", "pdf_links"
+        expected, failed_checks = "check_failed", {"pdf_links"}
 
     with httpx.Client(
         base_url="http://testserver",
@@ -76,9 +94,38 @@ def test_comparison_checks_facts_excerpts_and_links(suite, mismatch):
         result = run_case(client, case, suite.papers)
 
     assert result["outcome"] == expected
-    assert {name for name, passed in result["checks"].items() if not passed} == (
-        {failed_check} if failed_check else set()
-    )
+    assert {
+        name for name, passed in result["checks"].items() if not passed
+    } == failed_checks
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["swapped_values", "swapped_sources", "merged_claim"]
+)
+def test_attribution_rejects_correct_numbers_bound_to_the_wrong_paper(suite, mismatch):
+    case = next(case for case in suite.cases if case.id == "compare-demographics")
+    answer = mock_comparison_response(case, suite)
+    first, second = answer["claims"]
+    if mismatch == "swapped_values":
+        first["text"] = first["text"].replace("14:14", "19:9")
+        second["text"] = second["text"].replace("19:9", "14:14")
+    elif mismatch == "swapped_sources":
+        first["citations"], second["citations"] = (
+            second["citations"],
+            first["citations"],
+        )
+    else:
+        first["text"] += second["text"]
+        first["citations"] += second["citations"]
+        answer["claims"] = [first]
+    answer["answer"] = "\n".join(claim["text"] for claim in answer["claims"])
+
+    checks = check_answer(case, suite.papers, AskResponse.model_validate(answer))
+
+    assert checks["key_facts"]
+    assert checks["reference_excerpts"]
+    assert checks["claim_excerpts"]
+    assert not checks["paper_attribution"]
 
 
 def test_each_paper_can_use_an_equivalent_reference_passage(suite):

@@ -220,9 +220,11 @@ def test_comparison_ranks_matching_evidence_from_each_paper_first(workspace):
 
 
 @pytest.mark.parametrize(("mode", "status"), [("mlx", 200), ("openai", 502)])
-@pytest.mark.parametrize("initial_number", [28, 41])
+@pytest.mark.parametrize(
+    ("initial_number", "focused_miss"), [(28, False), (28, True), (41, False)]
+)
 def test_invalid_comparison_retries_only_in_mlx_mode(
-    workspace, monkeypatch, mode, status, initial_number
+    workspace, monkeypatch, mode, status, initial_number, focused_miss
 ):
     client, encode_query, complete = workspace
     config = api.LLMConfig().model_copy(update={"api_mode": mode})
@@ -241,13 +243,16 @@ def test_invalid_comparison_retries_only_in_mlx_mode(
         "text": "第二篇有 16 人。",
         "citations": [{"evidence_id": "E2", "quote": "16 participants"}],
     }
-    complete.side_effect = [
+    replies = [
         model_response(query=ENGLISH_QUERY),
         model_response(
             claims=[{**first_claim, "text": f"第一篇有 {initial_number} 人。"}]
         ),
-        model_response(claims=[first_claim, second_claim]),
     ]
+    if focused_miss:
+        replies.append(model_response(claims=[first_claim]))
+    replies.append(model_response(claims=[first_claim, second_claim]))
+    complete.side_effect = replies
 
     response = client.post(
         "/ask", json={"question": CHINESE_QUESTION, "paper_ids": [first, second]}
@@ -256,21 +261,21 @@ def test_invalid_comparison_retries_only_in_mlx_mode(
     assert response.status_code == status, response.text
     encode_query.assert_called_once_with(ENGLISH_QUERY)
     if mode == "mlx":
-        assert complete.call_count == 3
-        full, focused = [
+        assert complete.call_count == (4 if focused_miss else 3)
+        full, *focused = [
             call.kwargs["messages"][1]["content"]
             for call in complete.call_args_list[1:]
         ]
         evidence_header = re.compile(r"^\[E\d+\] Paper:", re.MULTILINE)
         assert len(evidence_header.findall(full)) == 6
-        assert len(evidence_header.findall(focused)) == (
-            4 if initial_number == 28 else 6
+        assert all(
+            len(evidence_header.findall(context)) == (4 if initial_number == 28 else 6)
+            for context in focused
         )
-        if initial_number == 41:
-            assert (
-                "cannot support a total"
-                in complete.call_args.kwargs["messages"][0]["content"]
-            )
+        assert (
+            "cannot support a total"
+            in complete.call_args.kwargs["messages"][0]["content"]
+        ) == (initial_number == 41 or focused_miss)
         assert [item["paper_id"] for item in response.json()["citations"]] == [
             first,
             second,

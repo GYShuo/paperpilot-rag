@@ -91,8 +91,8 @@
       "reference_answer": "NEPR 为 28 人，男女比 14:14；MRC 为 28 人，男女比 19:9。",
       "answer_patterns": ["28|二十八", "14\\s*[:：/比]\\s*14|男.{0,12}14.{0,12}女.{0,12}14|14.{0,6}男.{0,12}14.{0,6}女|(?:男女|男性和女性).{0,8}各.{0,4}14", "19\\s*[:：/比]\\s*9|男.{0,12}19.{0,12}女.{0,12}9|19.{0,6}男.{0,12}9.{0,6}女"],
       "evidence": [
-        {"paper": "nepr", "page": 6, "quote": "A total of 28 participants (male : female = 14 : 14)"},
-        {"paper": "mrc", "page": 7, "quote": "A total of 28 people (male:female = 19 : 9)"}
+        {"paper": "nepr", "page": 6, "quote": "A total of 28 participants (male : female = 14 : 14)", "claim_patterns": ["NEPR|Non-Euclidean Portal Reset|Nobody Stop Me|非欧.{0,10}(?:传送门|门户)|第一篇", "(?<!\\d)28(?!\\d)|二十八", "14\\s*[:：/比]\\s*14|男.{0,12}14.{0,12}女.{0,12}14|14.{0,6}男.{0,12}14.{0,6}女|(?:男女|男性和女性).{0,8}各.{0,4}14"]},
+        {"paper": "mrc", "page": 7, "quote": "A total of 28 people (male:female = 19 : 9)", "claim_patterns": ["MRC|Multi-user Reset Controller|多用户重置|第二篇", "(?<!\\d)28(?!\\d)|二十八", "19\\s*[:：/比]\\s*9|男.{0,12}19.{0,12}女.{0,12}9|19.{0,6}男.{0,12}9.{0,6}女"]}
       ]
     },
     {
@@ -103,8 +103,8 @@
       "reference_answer": "NEPR 的虚拟城市为 100×100 米，MRC 的虚拟地牢为 40×40 米。",
       "answer_patterns": ["100\\s*(?:米|m)?\\s*[×xX*乘]\\s*100(?!\\d)|长(?:度)?(?:[和、与及]宽(?:度)?|宽(?:度)?)\\s*(?:各|均|都)(?:为|是)?\\s*100\\s*(?:米|m)", "40\\s*(?:米|m)?\\s*[×xX*乘]\\s*40(?!\\d)|长(?:度)?(?:[和、与及]宽(?:度)?|宽(?:度)?)\\s*(?:各|均|都)(?:为|是)?\\s*40\\s*(?:米|m)"],
       "evidence": [
-        {"paper": "nepr", "page": 6, "quote": "is 100 × 100m2"},
-        {"paper": "mrc", "page": 7, "quote": "dungeon-like environment of 40×40 m2"}
+        {"paper": "nepr", "page": 6, "quote": "is 100 × 100m2", "claim_patterns": ["NEPR|Non-Euclidean Portal Reset|Nobody Stop Me|非欧.{0,10}(?:传送门|门户)|第一篇", "100\\s*(?:米|m)?\\s*[×xX乘]\\s*100(?!\\d)|长(?:度)?(?:[和、与及]宽(?:度)?|宽(?:度)?)\\s*(?:各|均|都)(?:为|是)?\\s*100\\s*(?:米|m)"]},
+        {"paper": "mrc", "page": 7, "quote": "dungeon-like environment of 40×40 m2", "claim_patterns": ["MRC|Multi-user Reset Controller|多用户重置|第二篇", "40\\s*(?:米|m)?\\s*[×xX乘]\\s*40(?!\\d)|长(?:度)?(?:[和、与及]宽(?:度)?|宽(?:度)?)\\s*(?:各|均|都)(?:为|是)?\\s*40\\s*(?:米|m)"]}
       ]
     },
     {
@@ -115,8 +115,8 @@
       "reference_answer": "NEPR 为 12 美元，MRC 为 8 美元。",
       "answer_patterns": ["(?<!\\d)12(?!\\d)|十二", "(?<!\\d)8(?!\\d)|八", "美元|\\$|USD"],
       "evidence": [
-        {"paper": "nepr", "page": 6, "quote": "advertisements offering $12 for participation"},
-        {"paper": "mrc", "page": 7, "quote": "pay them 8 US dollars"}
+        {"paper": "nepr", "page": 6, "quote": "advertisements offering $12 for participation", "claim_patterns": ["NEPR|Non-Euclidean Portal Reset|Nobody Stop Me|非欧.{0,10}(?:传送门|门户)|第一篇", "(?<!\\d)12(?!\\d)|十二", "美元|\\$|USD"]},
+        {"paper": "mrc", "page": 7, "quote": "pay them 8 US dollars", "claim_patterns": ["MRC|Multi-user Reset Controller|多用户重置|第二篇", "(?<!\\d)8(?!\\d)|八", "美元|\\$|USD"]}
       ]
     },
     {

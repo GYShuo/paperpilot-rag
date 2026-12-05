@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from httpx2 import HTTPError as TestClientHTTPError
 from pydantic import BaseModel, ConfigDict, Field
 
-from paper_rag.api.main import QA_ERROR_HEADER, AskResponse
+from paper_rag.api.main import QA_ERROR_HEADER, AskResponse, CitationResponse
 from paper_rag.data.pdf_parser import parse_paper_pdf
 from paper_rag.generation.query_translation import contains_han
 
@@ -35,6 +35,7 @@ class EvidencePassage(BaseModel):
 class Evidence(EvidencePassage):
     paper: str
     alternatives: list[EvidencePassage] = Field(default_factory=list)
+    claim_patterns: list[str] = Field(default_factory=list)
 
     @property
     def passages(self) -> tuple[EvidencePassage, ...]:
@@ -59,6 +60,45 @@ class Suite(BaseModel):
 
 def normalized(text: str) -> str:
     return " ".join(text.casefold().split())
+
+
+def matches_facts(text: str, patterns: list[str]) -> bool:
+    text = text.replace("*", "").replace("`", "")
+    return all(
+        re.search(pattern, text, re.IGNORECASE | re.DOTALL) for pattern in patterns
+    )
+
+
+def matches_reference(
+    citation: CitationResponse, evidence: Evidence, paper: Paper
+) -> bool:
+    return citation.paper_id == paper.paper_id and any(
+        citation.page_number == passage.page
+        and normalized(passage.quote) in normalized(citation.text)
+        for passage in evidence.passages
+    )
+
+
+def has_attributed_claim(answer: AskResponse, evidence: Evidence, paper: Paper) -> bool:
+    paper_citations = {
+        citation.evidence_id
+        for citation in answer.citations
+        if citation.paper_id == paper.paper_id
+    }
+    reference_ids = {
+        citation.evidence_id
+        for citation in answer.citations
+        if matches_reference(citation, evidence, paper)
+    }
+    for claim in answer.claims or []:
+        claim_ids = {citation.evidence_id for citation in claim.citations}
+        if (
+            claim_ids <= paper_citations
+            and claim_ids & reference_ids
+            and matches_facts(claim.text, evidence.claim_patterns)
+        ):
+            return True
+    return False
 
 
 def validate_references(suite: Suite, pdf_dir: Path) -> None:
@@ -88,11 +128,13 @@ def validate_references(suite: Suite, pdf_dir: Path) -> None:
             raise ValueError(f"{case.id}: test category conflicts with paper selection")
         if not case.answer_patterns or {item.paper for item in case.evidence} != papers:
             raise ValueError(f"{case.id}: incomplete answer or evidence expectations")
-        for pattern in case.answer_patterns:
-            if not re.search(pattern, case.reference_answer, re.IGNORECASE | re.DOTALL):
-                raise ValueError(
-                    f"{case.id}: a key-fact pattern misses its own reference answer"
-                )
+        expectations = case.answer_patterns + [
+            pattern for item in case.evidence for pattern in item.claim_patterns
+        ]
+        if not matches_facts(case.reference_answer, expectations):
+            raise ValueError(
+                f"{case.id}: a key-fact pattern misses its own reference answer"
+            )
         for item in case.evidence:
             for passage in item.passages:
                 if normalized(passage.quote) not in pages[item.paper].get(
@@ -119,9 +161,8 @@ def check_answer(
     paper_ids = {papers[name].paper_id for name in case.papers}
     evidence_ids = {item.evidence_id for item in citations}
     checks["chinese_answer"] = result.answerable and contains_han(answer)
-    checks["key_facts"] = result.answerable and all(
-        re.search(pattern, answer, re.IGNORECASE | re.DOTALL)
-        for pattern in case.answer_patterns
+    checks["key_facts"] = result.answerable and matches_facts(
+        answer, case.answer_patterns
     )
     checks["citation_contract"] = (
         bool(citations)
@@ -131,12 +172,7 @@ def check_answer(
     )
     checks["reference_excerpts"] = all(
         any(
-            citation.paper_id == papers[item.paper].paper_id
-            and any(
-                citation.page_number == passage.page
-                and normalized(passage.quote) in normalized(citation.text)
-                for passage in item.passages
-            )
+            matches_reference(citation, item, papers[item.paper])
             for citation in citations
         )
         for item in case.evidence
@@ -160,6 +196,12 @@ def check_answer(
                 )
                 for claim in result.claims
             )
+        )
+    attributed = [item for item in case.evidence if item.claim_patterns]
+    if attributed:
+        checks["paper_attribution"] = all(
+            has_attributed_claim(result, item, papers[item.paper])
+            for item in attributed
         )
     return checks
 

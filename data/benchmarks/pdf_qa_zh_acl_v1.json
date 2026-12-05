@@ -55,8 +55,8 @@
       "reference_answer": "QASPER 有 5,049 道问题，SciFact 有 1,409 条科学陈述。",
       "answer_patterns": ["(?<!\\d)5[ ,，]?049(?!\\d)", "(?<!\\d)1[ ,，]?409(?!\\d)"],
       "evidence": [
-        {"paper": "qasper", "page": 1, "quote": "5,049 questions over 1,585", "alternatives": [{"page": 2, "quote": "5,049 questions over 1,585"}]},
-        {"paper": "scifact", "page": 2, "quote": "dataset of 1,409 scientific claims", "alternatives": [{"page": 5, "quote": "All 556 516 337 1409"}]}
+        {"paper": "qasper", "page": 1, "quote": "5,049 questions over 1,585", "alternatives": [{"page": 2, "quote": "5,049 questions over 1,585"}], "claim_patterns": ["QASPER", "(?<!\\d)5[ ,，]?049(?!\\d)"]},
+        {"paper": "scifact", "page": 2, "quote": "dataset of 1,409 scientific claims", "alternatives": [{"page": 5, "quote": "All 556 516 337 1409"}], "claim_patterns": ["SciFact", "(?<!\\d)1[ ,，]?409(?!\\d)"]}
       ]
     },
     {
