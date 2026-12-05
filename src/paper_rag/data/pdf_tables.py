@@ -10,6 +10,8 @@ _NUMBER = re.compile(
     r"[+\-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
     r"(?:[eE][+\-−]?\d+|%)?"
 )
+Box = tuple[float, float, float, float]
+CellLines = list[tuple[float, str]]
 
 
 @dataclass(frozen=True)
@@ -20,9 +22,7 @@ class Word:
     text: str
 
 
-def _cell_lines(
-    cell: tuple[float, float, float, float] | None, words: list[Word]
-) -> list[tuple[float, str]]:
+def _cell_lines(cell: Box | None, words: list[Word]) -> CellLines:
     if cell is None:
         return []
     x0, y0, x1, y1 = cell
@@ -47,7 +47,7 @@ def _cell_lines(
     ]
 
 
-def _row_cells(columns: list[list[tuple[float, str]]]) -> list[list[str]]:
+def _row_cells(columns: list[CellLines]) -> list[list[str]]:
     if all(len(column) <= 1 for column in columns[1:]):
         return [[" ".join(text for _, text in column) for column in columns]]
 
@@ -61,7 +61,7 @@ def _row_cells(columns: list[list[tuple[float, str]]]) -> list[list[str]]:
     return [[text for _, text in row] for row in rows]
 
 
-def _table_caption(page: pymupdf.Page, bbox: tuple[float, float, float, float]) -> str:
+def _table_caption(page: pymupdf.Page, bbox: Box) -> str:
     candidates = []
     for x0, y0, x1, y1, raw, _, kind in page.get_text("blocks"):
         text = clean_text(raw.replace("\n", " "))
@@ -74,8 +74,64 @@ def _table_caption(page: pymupdf.Page, bbox: tuple[float, float, float, float]) 
     return min(candidates)[1] if candidates else ""
 
 
+def _grouped_headers(
+    header_boxes: list[Box | None],
+    row_boxes: list[list[Box | None]],
+    grid: list[list[CellLines]],
+    words: list[Word],
+) -> tuple[list[str], int] | None:
+    """Map parent headings to leaf columns, using the first numeric body row."""
+    for first_body, (boxes, cells) in enumerate(
+        zip(row_boxes[:2], grid[:2], strict=True)
+    ):
+        if (
+            cells[0]
+            and any(
+                _NUMBER.fullmatch(text) for column in cells[1:] for _, text in column
+            )
+            and all(box is not None for box in boxes)
+        ):
+            leaf_boxes = [box for box in boxes if box is not None]
+            break
+    else:
+        return None
+
+    names = [""] * len(leaf_boxes)
+    found_group = False
+    for header in header_boxes:
+        if header is None:
+            continue
+        x0, y0, x1, y1 = header
+        children = [
+            i for i, box in enumerate(leaf_boxes) if x0 <= (box[0] + box[2]) / 2 < x1
+        ]
+        if not children or any(names[i] for i in children):
+            return None
+        lines = _cell_lines(header, words)
+        if len(children) == 1 and len(lines) == 1:
+            names[children[0]] = lines[0][1]
+            continue
+        if len(children) < 2 or len(lines) != (1 if first_body else 2):
+            return None
+        found_group = True
+        first_line, parent = lines[0]
+        if not first_body:
+            y0 = (first_line + lines[1][0]) / 2
+        for child in children:
+            if first_body:
+                leaf = grid[0][child]
+            else:
+                box = leaf_boxes[child]
+                leaf = _cell_lines((box[0], y0, box[2], y1), words)
+            if len(leaf) != 1:
+                return None
+            names[child] = f"{parent} / {leaf[0][1]}"
+
+    return (names, first_body) if found_group and all(names) else None
+
+
 def extract_table_rows(page: pymupdf.Page) -> list[str]:
-    """Read simple numeric tables using cell boundaries and the page's words."""
+    """Read numeric tables using cell boundaries and the page's words."""
     try:
         tables = page.find_tables().tables
     except (RuntimeError, ValueError):
@@ -90,9 +146,11 @@ def extract_table_rows(page: pymupdf.Page) -> list[str]:
 
     evidence = []
     for table in tables:
-        header_cells = [_cell_lines(cell, words) for cell in table.header.cells]
+        header_boxes = table.header.cells
+        header_cells = [_cell_lines(cell, words) for cell in header_boxes]
         data_rows = table.rows if table.header.external else table.rows[1:]
-        grid = [[_cell_lines(cell, words) for cell in row.cells] for row in data_rows]
+        row_boxes = [row.cells for row in data_rows]
+        grid = [[_cell_lines(cell, words) for cell in row] for row in row_boxes]
         if any(len(row) != len(header_cells) for row in grid):
             continue
         # The detected grid can include a thin, entirely empty separator column.
@@ -102,9 +160,22 @@ def extract_table_rows(page: pymupdf.Page) -> list[str]:
             if cell or any(row[i] for row in grid)
         ]
         header_cells = [header_cells[i] for i in occupied]
-        if len(header_cells) < 2 or any(len(cell) != 1 for cell in header_cells):
+        if len(header_cells) < 2:
             continue
-        headers = [cell[0][1] for cell in header_cells]
+        grid = [[row[i] for i in occupied] for row in grid]
+        if all(len(cell) == 1 for cell in header_cells):
+            headers = [cell[0][1] for cell in header_cells]
+        else:
+            grouped = _grouped_headers(
+                [header_boxes[i] for i in occupied],
+                [[row[i] for i in occupied] for row in row_boxes],
+                grid,
+                words,
+            )
+            if grouped is None:
+                continue
+            headers, start = grouped
+            grid = grid[start:]
         if not all(headers) or len({header.casefold() for header in headers}) != len(
             headers
         ):
@@ -113,8 +184,7 @@ def extract_table_rows(page: pymupdf.Page) -> list[str]:
             continue
         caption = _table_caption(page, table.bbox)
         for row in grid:
-            columns = [row[i] for i in occupied]
-            for cells in _row_cells(columns):
+            for cells in _row_cells(row):
                 if not cells[0] or not any(
                     _NUMBER.fullmatch(value) for value in cells[1:]
                 ):

@@ -89,6 +89,49 @@ def test_table_rows_keep_column_labels_and_exact_values_through_chunking(
     ]
 
 
+@pytest.mark.parametrize("split_header", [False, True])
+def test_table_rows_preserve_parent_headers_for_repeated_column_names(
+    tmp_path: Path, split_header: bool
+) -> None:
+    path = tmp_path / "grouped-table.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        for y in (100, 150, 180, 210):
+            page.draw_line((65, y), (510, y))
+        if split_header:
+            page.draw_line((170, 125), (510, 125))
+        for x in (65, 170, 340, 510):
+            page.draw_line((x, 100), (x, 210))
+        for x in (255, 425):
+            page.draw_line((x, 125 if split_header else 150), (x, 210))
+        for x, y, label in (
+            (75, 131, "Input"),
+            (224, 117, "Extractive"),
+            (395, 117, "Overall"),
+            (193, 140, "Dev."),
+            (278, 140, "Test"),
+            (363, 140, "Dev."),
+            (448, 140, "Test"),
+        ):
+            page.insert_text((x, y), label)
+        for y, cells in (
+            (170, ("Q only", "4.60", "5.91", "17.81", "22.48")),
+            (200, ("Q+Full Text", "26.07", "30.96", "29.05", "32.80")),
+        ):
+            for x, text in zip((75, 193, 278, 363, 448), cells, strict=True):
+                page.insert_text((x, y), text)
+        page.insert_text((65, 230), "Table 2: Answer F1.")
+        document.save(path)
+
+    paper = parse_paper_pdf(path)
+    rows = [p.text for p in paper.sections[0].paragraphs if p.kind == "table"]
+    assert len(rows) == 2
+    assert rows[1] == (
+        "Table 2: Answer F1.\nInput: Q+Full Text | Extractive / Dev.: 26.07 | "
+        "Extractive / Test: 30.96 | Overall / Dev.: 29.05 | Overall / Test: 32.80"
+    )
+
+
 def test_uses_filename_fallback_and_content_based_id(tmp_path: Path) -> None:
     path = tmp_path / "original.pdf"
     with pymupdf.open() as document:

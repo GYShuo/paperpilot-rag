@@ -5,6 +5,10 @@
       "filename": "MARR_arxiv.pdf",
       "paper_id": "pdf-ca67c419d69642cd12b80c2cb02e3fa98b2835317ed227b3fe6413c43231114b"
     },
+    "qasper": {
+      "filename": "QASPER.pdf",
+      "paper_id": "pdf-b15b4378988ed4e553dd312eaf334411abcf1fb28c53b846d360435eb55cd193"
+    },
     "scifact": {
       "filename": "SciFact.pdf",
       "paper_id": "pdf-e51a1fab569f2dcb00f7806fe95094e25a34c027140709725d3d05b7a0af9ac7"
@@ -46,6 +50,42 @@
       "reference_answer": "表 1 的学习率是 0.001。",
       "answer_patterns": ["(?<![\\d.])0\\.001(?!\\d)"],
       "evidence": [{"paper": "mrc", "page": 4, "quote": "Hyperparameters: learning rate | Value: 0.001"}]
+    },
+    {
+      "id": "mrc-apf-mrc-mean-resets",
+      "category": "single",
+      "papers": ["mrc"],
+      "question": "MRC 论文表 5 中，Result 为 M 的一行，APF + MRC 对应的平均重置次数是多少？请用一句中文回答。",
+      "reference_answer": "APF + MRC 的平均重置次数是 1,955.79。",
+      "answer_patterns": ["^(?!.*(?<!\\d)2[ ,，]?612\\.86(?!\\d)).*(?<![\\d.])1[ ,，]?955\\.79(?!\\d)"],
+      "evidence": [{"paper": "mrc", "page": 8, "quote": "Redirection algorithm + Reset technique / APF + MRC: 1955.79"}]
+    },
+    {
+      "id": "qasper-overall-test",
+      "category": "single",
+      "papers": ["qasper"],
+      "question": "QASPER 论文表 2，Q+Full Text 这一行，Overall 大类下的 Test 数值是多少？请用一句中文回答。",
+      "reference_answer": "Q+Full Text 行的 Overall / Test 是 32.80。",
+      "answer_patterns": ["^(?!.*(?<!\\d)29\\.05(?!\\d)).*(?<![\\d.])32\\.80?(?!\\d)"],
+      "evidence": [{"paper": "qasper", "page": 7, "quote": "Overall / Dev.: 29.05 | Overall / Test: 32.80"}]
+    },
+    {
+      "id": "qasper-overall-dev",
+      "category": "single",
+      "papers": ["qasper"],
+      "question": "QASPER 论文表 2 中，Q+Full Text 行的 Overall 大类、Dev 列的值是多少？请用一句中文回答。",
+      "reference_answer": "Q+Full Text 行的 Overall / Dev. 是 29.05。",
+      "answer_patterns": ["^(?!.*(?<!\\d)32\\.80?(?!\\d)).*(?<![\\d.])29\\.05(?!\\d)"],
+      "evidence": [{"paper": "qasper", "page": 7, "quote": "Overall / Dev.: 29.05 | Overall / Test: 32.80"}]
+    },
+    {
+      "id": "qasper-led-large-dev",
+      "category": "single",
+      "papers": ["qasper"],
+      "question": "QASPER 论文表 3 中，LED-large 的 Evidence F1 在 Dev 列的数值是多少？请用一句中文回答。",
+      "reference_answer": "LED-large 的 Evidence F1 在 Dev 列为 31.25。",
+      "answer_patterns": ["^(?!.*(?<!\\d)39\\.37(?!\\d)).*(?<![\\d.])31\\.25(?!\\d)"],
+      "evidence": [{"paper": "qasper", "page": 7, "quote": "Model: LED-large | Evidence F1 / Dev.: 31.25 | Evidence F1 / Test: 39.37"}]
     }
   ]
 }
