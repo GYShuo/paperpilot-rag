@@ -2,6 +2,7 @@ import pytest
 
 from paper_rag.generation.answer_parser import (
     AnswerValidationError,
+    NumericEvidenceError,
     parse_answer,
     parse_claims,
 )
@@ -219,3 +220,46 @@ def test_legacy_answer_keeps_resolved_sources_without_claims(packed_context):
     )
     assert result.citation_ids == ("E1",)
     assert result.claims == ()
+
+
+@pytest.mark.parametrize(
+    ("given", "claimed", "supported"),
+    [
+        ("The dataset contains 1,409 claims.", "论文报告 １４０９ 条。", True),
+        ("The dataset contains 1.4K claims.", "论文报告 1409 条。", False),
+        ("The rate was 16 percent.", "比率为16%。", True),
+        ("The group had 16 people.", "比率为16%。", False),
+        ("The estimate was −2.5.", "估计值是 2.5。", False),
+    ],
+)
+def test_claims_require_numbers_that_appear_in_cited_evidence(
+    given, claimed, supported
+):
+    context = pack_context([make_ranked(1, given)], count_words, ContextBudget())
+    payload = {"claims": [{"text": claimed, "citations": ["E1"]}]}
+
+    if supported:
+        assert parse_claims(payload, context).answer == claimed
+    else:
+        with pytest.raises(NumericEvidenceError):
+            parse_claims(payload, context)
+
+
+def test_uses_the_cited_paragraph_if_short_quote_omits_the_number():
+    source = "The dataset contains 1,409 claims. We report test accuracy."
+    context = pack_context([make_ranked(1, source)], count_words, ContextBudget())
+    result = parse_claims(
+        {
+            "claims": [
+                {
+                    "text": "共 1409 条。",
+                    "citations": [
+                        {"evidence_id": "E1", "quote": "We report test accuracy."}
+                    ],
+                }
+            ]
+        },
+        context,
+    )
+    assert result.claims[0].citations[0].quote == source
+    assert not result.claims[0].citations[0].precise

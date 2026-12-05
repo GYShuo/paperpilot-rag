@@ -56,7 +56,7 @@
       "answer_patterns": ["(?<!\\d)5[ ,，]?049(?!\\d)", "(?<!\\d)1[ ,，]?409(?!\\d)"],
       "evidence": [
         {"paper": "qasper", "page": 1, "quote": "5,049 questions over 1,585", "alternatives": [{"page": 2, "quote": "5,049 questions over 1,585"}]},
-        {"paper": "scifact", "page": 2, "quote": "dataset of 1,409 scientific claims"}
+        {"paper": "scifact", "page": 2, "quote": "dataset of 1,409 scientific claims", "alternatives": [{"page": 5, "quote": "All 556 516 337 1409"}]}
       ]
     },
     {

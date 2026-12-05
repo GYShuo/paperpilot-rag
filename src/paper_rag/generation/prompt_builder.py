@@ -63,6 +63,16 @@ CLAIM_FORMAT = (
     'If you cannot support an answer, return {"claims": []}.'
 )
 
+NUMERIC_CLAIM_FORMAT = (
+    "\nFirst, copy verbatim passages identifying the exact numbers requested for each paper. "
+    "Claims that give an exact count require evidence that states the count exactly and explains what is counted. "
+    "An approximate figure or the count of one group cannot support a total. Select an ID for each exact passage. "
+    "Put citations before the claim text. Return only JSON with this format: "
+    '{"claims":[{"citations":[{"evidence_id":"E1","quote":"a contiguous exact quote"}],'
+    '"text":"a claim supported by the quote"}]}. '
+    'If there is insufficient exact evidence for a requested comparison, return {"claims":[]}.'
+)
+
 
 COMPARISON_INSTRUCTIONS = (
     "\nCompare the selected papers using the title attached to each evidence block. "
@@ -107,6 +117,7 @@ def prepare_prompt(
     *,
     paper_titles: Mapping[str, str] | None = None,
     cited_claims: bool = False,
+    prioritize_numeric_evidence: bool = False,
 ) -> PreparedPrompt:
     """Prepare evidence and messages under a local request token estimate."""
 
@@ -121,7 +132,10 @@ def prepare_prompt(
     chinese = contains_han(question)
     if cited_claims:
         language = "Simplified Chinese" if chinese else "English"
-        system_prompt = _SYSTEM_PROMPT.format(language=language) + CLAIM_FORMAT
+        claim_format = (
+            NUMERIC_CLAIM_FORMAT if prioritize_numeric_evidence else CLAIM_FORMAT
+        )
+        system_prompt = _SYSTEM_PROMPT.format(language=language) + claim_format
         if chinese:
             system_prompt += _CHINESE_STYLE
     else:

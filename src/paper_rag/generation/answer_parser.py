@@ -1,5 +1,8 @@
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
+from decimal import Decimal, InvalidOperation
 from typing import Self
+from unicodedata import normalize
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -8,6 +11,33 @@ from paper_rag.generation.context_packer import EvidenceBlock, PackedContext
 
 class AnswerValidationError(ValueError):
     """Raised when a generated answer violates the response contract."""
+
+
+class NumericEvidenceError(AnswerValidationError):
+    """Raised when an answer gives a number absent from its cited text."""
+
+
+_NUMBER = re.compile(
+    r"(?<![A-Za-z0-9_])(?<![A-Za-z][_-])"
+    r"(?P<number>[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
+    r"(?:[eE][+-]?\d+)?)"
+    r"(?P<suffix>[kK万亿](?![A-Za-z])|%|[ \t]+percent\b)?",
+    re.IGNORECASE,
+)
+
+
+def numeric_values(text: str) -> set[tuple[Decimal, str]]:
+    values = set()
+    for match in _NUMBER.finditer(normalize("NFKC", text).replace("−", "-")):
+        suffix = (match["suffix"] or "").strip().casefold()
+        try:
+            value = Decimal(match["number"].replace(",", ""))
+        except InvalidOperation:
+            raise NumericEvidenceError(
+                "Could not normalize the cited number."
+            ) from None
+        values.add((value, "%" if suffix == "percent" else suffix))
+    return values
 
 
 class AnswerPayload(BaseModel):
@@ -126,7 +156,12 @@ def parse_claims(
 ) -> ValidatedAnswer:
     """Build the public answer from claims with verified source excerpts."""
     if "claims" not in data:
-        return parse_answer(data, packed_context)
+        result = parse_answer(data, packed_context)
+        required = numeric_values(result.answer)
+        sources = "\n".join(citation.chunk.text for citation in result.citations)
+        if required and required - numeric_values(sources):
+            raise NumericEvidenceError("Answer number missing from its cited evidence.")
+        return result
     try:
         payload = ClaimsPayload.model_validate(data)
     except ValidationError as exc:
@@ -159,6 +194,22 @@ def parse_claims(
             claim_ids.add(evidence_id)
             used[evidence_id] = block
             excerpts.append(CitedExcerpt(block, quote if precise else source, precise))
+
+        missing = numeric_values(claim.text)
+        for excerpt in excerpts:
+            if not missing:
+                break
+            missing -= numeric_values(excerpt.quote)
+        for index, excerpt in enumerate(excerpts):
+            if not missing:
+                break
+            source = " ".join(excerpt.evidence.chunk.text.split())
+            found = missing & numeric_values(source)
+            if found:
+                excerpts[index] = replace(excerpt, quote=source, precise=False)
+                missing -= found
+        if missing:
+            raise NumericEvidenceError("Claim number missing from its cited evidence.")
         claims.append(CitedClaim(claim.text, tuple(excerpts)))
 
     return ValidatedAnswer(

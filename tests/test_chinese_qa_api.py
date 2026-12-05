@@ -220,8 +220,9 @@ def test_comparison_ranks_matching_evidence_from_each_paper_first(workspace):
 
 
 @pytest.mark.parametrize(("mode", "status"), [("mlx", 200), ("openai", 502)])
-def test_incomplete_comparison_retries_only_in_mlx_mode(
-    workspace, monkeypatch, mode, status
+@pytest.mark.parametrize("initial_number", [28, 41])
+def test_invalid_comparison_retries_only_in_mlx_mode(
+    workspace, monkeypatch, mode, status, initial_number
 ):
     client, encode_query, complete = workspace
     config = api.LLMConfig().model_copy(update={"api_mode": mode})
@@ -242,7 +243,9 @@ def test_incomplete_comparison_retries_only_in_mlx_mode(
     }
     complete.side_effect = [
         model_response(query=ENGLISH_QUERY),
-        model_response(claims=[first_claim]),
+        model_response(
+            claims=[{**first_claim, "text": f"第一篇有 {initial_number} 人。"}]
+        ),
         model_response(claims=[first_claim, second_claim]),
     ]
 
@@ -260,14 +263,26 @@ def test_incomplete_comparison_retries_only_in_mlx_mode(
         ]
         evidence_header = re.compile(r"^\[E\d+\] Paper:", re.MULTILINE)
         assert len(evidence_header.findall(full)) == 6
-        assert len(evidence_header.findall(focused)) == 4
+        assert len(evidence_header.findall(focused)) == (
+            4 if initial_number == 28 else 6
+        )
+        if initial_number == 41:
+            assert (
+                "cannot support a total"
+                in complete.call_args.kwargs["messages"][0]["content"]
+            )
         assert [item["paper_id"] for item in response.json()["citations"]] == [
             first,
             second,
         ]
     else:
         assert complete.call_count == 2
-        assert response.headers[QA_ERROR_HEADER] == "answer_validation_failed"
+        expected = (
+            "answer_validation_failed"
+            if initial_number == 28
+            else "numeric_evidence_unverified"
+        )
+        assert response.headers[QA_ERROR_HEADER] == expected
 
 
 def test_comparison_identifies_the_paper_missing_from_context(workspace, monkeypatch):

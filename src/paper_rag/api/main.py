@@ -19,7 +19,10 @@ from paper_rag.data.import_jobs import ImportJob, ImportJobs, ImportKind, Import
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
 from paper_rag.data.pdf_parser import PaperPDFError
 from paper_rag.data.storage import storage_paths
-from paper_rag.generation.answer_parser import AnswerValidationError
+from paper_rag.generation.answer_parser import (
+    AnswerValidationError,
+    NumericEvidenceError,
+)
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import (
@@ -438,6 +441,12 @@ def create_app(
                 )
         except LLMGenerationError as exc:
             raise model_error_response(exc) from exc
+        except NumericEvidenceError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="引用的原文无法核对回答中的精确数字。",
+                headers={QA_ERROR_HEADER: "numeric_evidence_unverified"},
+            ) from exc
         except AnswerValidationError as exc:
             raise HTTPException(
                 status_code=502,

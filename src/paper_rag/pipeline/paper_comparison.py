@@ -6,6 +6,7 @@ from itertools import islice
 
 from paper_rag.generation.answer_parser import (
     AnswerValidationError,
+    NumericEvidenceError,
     ValidatedAnswer,
     parse_answer,
     parse_claims,
@@ -64,14 +65,20 @@ def compare_papers(
         for rank, hit in enumerate(islice(ranked, top_k), start=1)
     ]
 
-    def prepare_comparison(ranked_results: Sequence[RankedChunkLike]) -> PreparedPrompt:
+    def prepare_comparison(
+        ranked_results: Sequence[RankedChunkLike],
+        context_budget: ContextBudget = budget,
+        *,
+        prioritize_numeric_evidence: bool = False,
+    ) -> PreparedPrompt:
         return prepare_prompt(
             question=question,
             ranked_results=ranked_results,
             count_tokens=count_tokens,
-            budget=budget,
+            budget=context_budget,
             paper_titles=paper_titles,
             cited_claims=cited_claims,
+            prioritize_numeric_evidence=prioritize_numeric_evidence,
         )
 
     prepared = prepare_comparison(candidates)
@@ -88,14 +95,34 @@ def compare_papers(
             missing_paper_ids=missing,
         )
 
-    generation = llm_client.generate_json(prepared.messages)
-    parse = parse_claims if cited_claims else parse_answer
-    answer = parse(generation.data, packed)
-
     def covers_all_papers(result: ValidatedAnswer) -> bool:
         return {
             citation.chunk.paper_id for citation in result.citations
         } == required_papers
+
+    generation = llm_client.generate_json(prepared.messages)
+    parse = parse_claims if cited_claims else parse_answer
+    local_claims = cited_claims and llm_client.config.api_mode == "mlx"
+    try:
+        answer = parse(generation.data, packed)
+    except NumericEvidenceError:
+        if not local_claims:
+            raise
+        numeric_budget = replace(
+            budget,
+            target_context_tokens=max(budget.target_context_tokens, 6144),
+            request_token_limit=max(budget.request_token_limit, 8192),
+        )
+        retry = prepare_comparison(
+            candidates, numeric_budget, prioritize_numeric_evidence=True
+        )
+        generation = llm_client.generate_json(retry.messages)
+        answer = parse(generation.data, retry.packed_context)
+        if answer.answerable and not covers_all_papers(answer):
+            raise AnswerValidationError(
+                "A comparison must cite each selected paper."
+            ) from None
+        return answer
 
     if not answer.answerable or covers_all_papers(answer):
         return answer
@@ -103,11 +130,7 @@ def compare_papers(
     # A small local model can omit a paper when the prompt has many passages.
     # Retry once with the highest-ranked passages from each paper already retrieved.
     focus_size = 2 * len(paper_titles)
-    if (
-        cited_claims
-        and llm_client.config.api_mode == "mlx"
-        and len(candidates) > focus_size
-    ):
+    if local_claims and len(candidates) > focus_size:
         focused_prompt = prepare_comparison(candidates[:focus_size])
         focused = focused_prompt.packed_context
         if (
