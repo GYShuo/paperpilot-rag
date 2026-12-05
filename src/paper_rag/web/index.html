@@ -681,16 +681,15 @@
   get("ask").addEventListener("submit", async (event) => {
     event.preventDefault();
     const question = questionInput.value.trim();
-    const paperIds = [...state.selected];
-    if (!question || !paperIds.length || state.asking) return;
+    const selectedPapers = state.papers.filter((paper) => state.selected.has(paper.paper_id));
+    if (!question || !selectedPapers.length || state.asking) return;
+    const paperIds = selectedPapers.map((paper) => paper.paper_id);
     state.asking = true;
     questionInput.value = "";
     syncSelection();
     if (compact.matches) showLibrary(false);
     const { item: questionItem } = message("你", question, "user");
-    const titles = state.papers
-      .filter((paper) => paperIds.includes(paper.paper_id))
-      .map((paper) => paper.title);
+    const titles = selectedPapers.map((paper) => paper.title);
     questionItem.append(element("p", `检索范围 · ${titles.join("、")}`, "question-papers"));
     const { item, body } = message("PaperPilot", `正在检索 ${paperIds.length} 篇论文…`, "assistant");
     try {
