@@ -956,13 +956,15 @@ def recognize_raster_page(
         Image.frombytes("L", (image.width, image.height), image.samples)
     )
     width, height = raster.image.size
-    dark = np.asarray(raster.image) < 110
-    ranges = _horizontal_rules(dark, edge_tolerance=6 if raster.angle else 0)
-    grids = _grids(dark, ranges, edge_tolerance=6 if raster.angle else 3)
+    resampled = raster.to_original is not None
+    # Projective resampling can lighten thin ruling lines between pixels.
+    dark = np.asarray(raster.image) < (165 if raster.perspective_corrected else 110)
+    ranges = _horizontal_rules(dark, edge_tolerance=6 if resampled else 0)
+    grids = _grids(dark, ranges, edge_tolerance=6 if resampled else 3)
     horizontal = [
         region for region in ranges if not any(region.overlaps(grid) for grid in grids)
     ]
-    padding = 6 if raster.angle else 4
+    padding = 6 if resampled else 4
     png = _ocr_png(raster.image, grids, horizontal, padding)
     words = _recognize(png, sparse=bool(ranges))
     if ranges:
