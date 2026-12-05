@@ -1,12 +1,17 @@
 import re
 from dataclasses import dataclass
-from itertools import pairwise
+from itertools import chain, pairwise
+from math import isclose
 
 import pymupdf
 
 from paper_rag.data.normalizer import clean_text
 
-_CAPTION = re.compile(r"^Table\s+(?:\d+[a-z]?|[ivxlcdm]+)\s*[:.]", re.IGNORECASE)
+_CAPTION = re.compile(
+    r"^(?P<appendix>Appendix\s+)?Table\s+(?P<number>\d+[a-z]?|[ivxlcdm]+)\s*"
+    r"(?:(?P<continued>\(\s*continued\s*\)|continued(?=\s*(?:[:.]|$)))|[:.])",
+    re.IGNORECASE,
+)
 _NUMBER = re.compile(
     r"[+\-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
     r"(?:[eE][+\-−]?\d+|%)?"
@@ -28,6 +33,21 @@ class Word:
 class TableRow:
     text: str
     box: Box
+
+
+@dataclass(frozen=True)
+class TableColumns:
+    key: tuple[bool, str]
+    caption: str
+    headers: tuple[str, ...]
+    edges: tuple[tuple[float, float], ...]
+
+
+@dataclass(frozen=True)
+class _Caption:
+    key: tuple[bool, str]
+    text: str
+    continued: bool
 
 
 def _cell_lines(cell: Box | None, words: list[Word]) -> CellLines:
@@ -81,17 +101,38 @@ def _row_regions(bounds: Box, columns: list[CellLines], count: int) -> list[Box]
     return [(x0, top, x1, bottom) for top, bottom in pairwise(edges)]
 
 
-def _table_caption(page: pymupdf.Page, bbox: Box) -> str:
+def _caption_gap(table: Box, caption: Box) -> float:
+    x0, y0, x1, y1 = caption
+    overlap = min(table[2], x1) - max(table[0], x0)
+    if overlap < min(table[2] - table[0], x1 - x0) / 2:
+        return float("inf")
+    return max(y0 - table[3], table[1] - y1, 0.0)
+
+
+def _table_caption(
+    blocks: list[tuple], bbox: Box, table_boxes: list[Box]
+) -> _Caption | None:
     candidates = []
-    for x0, y0, x1, y1, raw, _, kind in page.get_text("blocks"):
+    for x0, y0, x1, y1, raw, _, kind in blocks:
         text = clean_text(raw.replace("\n", " "))
-        if kind != 0 or not _CAPTION.match(text):
+        match = _CAPTION.match(text)
+        if kind != 0 or match is None:
             continue
-        overlap = min(bbox[2], x1) - max(bbox[0], x0)
-        vertical_gap = max(y0 - bbox[3], bbox[1] - y1, 0.0)
-        if overlap >= min(bbox[2] - bbox[0], x1 - x0) / 2 and vertical_gap <= 150:
-            candidates.append((vertical_gap, text))
-    return min(candidates)[1] if candidates else ""
+
+        caption_box = (x0, y0, x1, y1)
+        distance = _caption_gap(bbox, caption_box)
+        continued = bool(match["continued"])
+        if distance > 150:
+            continue
+        if (
+            continued
+            and sum(_caption_gap(box, caption_box) <= distance for box in table_boxes)
+            != 1
+        ):
+            continue
+        key = (bool(match["appendix"]), match["number"].casefold())
+        candidates.append((distance, text, _Caption(key, text, continued)))
+    return min(candidates, key=lambda item: item[:2])[2] if candidates else None
 
 
 def _grouped_headers(
@@ -159,7 +200,7 @@ def _header_labels(row: list[CellLines]) -> list[str]:
     return [cell[0][1] if cell else "" for cell in row]
 
 
-def _format_row(headers: list[str], cells: list[str]) -> str | None:
+def _format_row(headers: tuple[str, ...] | list[str], cells: list[str]) -> str | None:
     if not cells[0] or not any(_NUMBER.fullmatch(value) for value in cells[1:]):
         return None
     if any(" | " in cell for cell in cells):
@@ -177,6 +218,22 @@ def _valid_headers(headers: list[str]) -> bool:
         and len(set(map(str.casefold, headers))) == len(headers)
         and not any(": " in header or " | " in header for header in headers)
     )
+
+
+def _wrapped_headers(first: list[str], second_row: list[CellLines]) -> list[str]:
+    second = _header_labels(second_row)
+    if (
+        not second
+        or second[0]
+        or any(_NUMBER.fullmatch(value) for value in [*first, *second])
+    ):
+        return []
+    # A wrapped header can repeat a prefix in separate columns, with the
+    # remaining text detected as a row of its own.
+    return [
+        f"{prefix} {suffix}" if suffix else prefix
+        for prefix, suffix in zip(first, second, strict=True)
+    ]
 
 
 def _subtable_body_rows(headers: list[str], row: list[CellLines]) -> list[list[str]]:
@@ -273,22 +330,134 @@ def _subtable_rows(
     return evidence
 
 
-def extract_table_rows(page: pymupdf.Page) -> list[TableRow]:
+def _numeric_rows(
+    headers: tuple[str, ...],
+    grid: list[list[CellLines]],
+    bounds: list[Box],
+    caption: str,
+) -> list[TableRow]:
+    evidence = []
+    for row, box in zip(grid, bounds, strict=True):
+        body = _row_cells(row)
+        for cells, region in zip(body, _row_regions(box, row, len(body)), strict=True):
+            text = _format_row(headers, cells)
+            if text:
+                evidence.append(
+                    TableRow(f"{caption}\n{text}" if caption else text, region)
+                )
+    return evidence
+
+
+def _column_edges(
+    boxes: list[Box | None], width: float
+) -> tuple[tuple[float, float], ...]:
+    if any(box is None for box in boxes):
+        return ()
+    return tuple((box[0] / width, box[2] / width) for box in boxes if box is not None)
+
+
+def _same_columns(
+    edges: tuple[tuple[float, float], ...],
+    previous: TableColumns,
+    *,
+    repeated_headers: bool = False,
+) -> bool:
+    new_edges = tuple(chain.from_iterable(edges))
+    old_edges = tuple(chain.from_iterable(previous.edges))
+    tolerance = 0.008
+    if repeated_headers:
+        # Complete matching headings corroborate the layout. The outside
+        # edges of a borderless grid follow its longest row labels or values.
+        new_edges, old_edges = new_edges[1:-1], old_edges[1:-1]
+        tolerance = 0.012
+    return len(new_edges) == len(old_edges) and all(
+        isclose(new, old, abs_tol=tolerance)
+        for new, old in zip(new_edges, old_edges, strict=True)
+    )
+
+
+def _same_headers(headers: list[str], previous: TableColumns) -> bool:
+    return tuple(map(str.casefold, headers)) == tuple(
+        map(str.casefold, previous.headers)
+    )
+
+
+def _continued_rows(
+    table: pymupdf.table.Table,
+    words: list[Word],
+    width: float,
+    previous: TableColumns,
+) -> list[TableRow]:
+    rows = table.rows
+    grid = [[_cell_lines(cell, words) for cell in row.cells] for row in rows]
+    if not grid:
+        return []
+    occupied = [i for i in range(len(grid[0])) if any(row[i] for row in grid)]
+    if not all(
+        _same_columns(_column_edges([row.cells[i] for i in occupied], width), previous)
+        for row in rows
+    ):
+        return []
+    grid = [[row[i] for i in occupied] for row in grid]
+    first = _row_cells(grid[0])
+    repeats_header = len(first) == 1 and _same_headers(first[0], previous)
+    if not repeats_header and (
+        not first or not all(_format_row(previous.headers, row) for row in first)
+    ):
+        return []
+    if table.header.external:
+        # A complete external header with different labels takes precedence.
+        header = _header_labels(
+            [_cell_lines(table.header.cells[i], words) for i in occupied]
+        )
+        if header and _valid_headers(header) and not _same_headers(header, previous):
+            return []
+    start = int(repeats_header)
+    return _numeric_rows(
+        previous.headers,
+        grid[start:],
+        [row.bbox for row in rows[start:]],
+        previous.caption,
+    )
+
+
+def extract_table_rows(
+    page: pymupdf.Page, previous_tables: list[TableColumns]
+) -> tuple[list[TableRow], list[TableColumns]]:
     """Read numeric tables using cell boundaries and the page's words."""
     try:
         tables = page.find_tables().tables
     except (RuntimeError, ValueError):
         # Table detection is optional for a page that still has readable text.
-        return []
+        return [], []
     if not tables:
-        return []
+        return [], []
     words = [
         Word((x0 + x1) / 2, (y0 + y1) / 2, y1 - y0, text)
         for x0, y0, x1, y1, text, *_ in page.get_text("words")
     ]
 
     evidence = []
+    current_tables = []
+    table_boxes = [table.bbox for table in tables]
+    blocks = page.get_text("blocks")
+    width = page.cropbox.width
     for table in tables:
+        label = _table_caption(blocks, table.bbox, table_boxes)
+        caption = label.text if label else ""
+        matches = [
+            source
+            for source in previous_tables
+            if label and label.continued and label.key == source.key
+        ]
+        previous = matches[0] if len(matches) == 1 else None
+        if previous is not None:
+            continued = _continued_rows(table, words, width, previous)
+            if continued:
+                evidence.extend(continued)
+                current_tables.append(previous)
+                continue
+
         header_boxes = table.header.cells
         header_cells = [_cell_lines(cell, words) for cell in header_boxes]
         data_rows = table.rows if table.header.external else table.rows[1:]
@@ -297,7 +466,6 @@ def extract_table_rows(page: pymupdf.Page) -> list[TableRow]:
         grid = [[_cell_lines(cell, words) for cell in row] for row in row_boxes]
         if any(len(row) != len(header_cells) for row in grid):
             continue
-        caption = _table_caption(page, table.bbox)
         subtables = _subtable_rows(header_cells, grid, bounds, caption)
         if subtables is not None:
             evidence.extend(subtables)
@@ -309,36 +477,51 @@ def extract_table_rows(page: pymupdf.Page) -> list[TableRow]:
             if cell or any(row[i] for row in grid)
         ]
         header_cells = [header_cells[i] for i in occupied]
-        if len(header_cells) < 2:
+        if len(header_cells) < 2 or not grid:
             continue
         grid = [[row[i] for i in occupied] for row in grid]
+        row_boxes = [[row[i] for i in occupied] for row in row_boxes]
+        start = 0
         if all(len(cell) == 1 for cell in header_cells):
             headers = [cell[0][1] for cell in header_cells]
+            if (
+                label
+                and label.continued
+                and any(_NUMBER.fullmatch(value) for value in headers[1:])
+            ):
+                continue
+            if not _valid_headers(headers) and len(grid) > 1:
+                headers = _wrapped_headers(headers, grid[0])
+                start = 1
         else:
             grouped = _grouped_headers(
                 [header_boxes[i] for i in occupied],
-                [[row[i] for i in occupied] for row in row_boxes],
+                row_boxes,
                 grid,
                 words,
             )
             if grouped is None:
                 continue
             headers, start = grouped
-            grid = grid[start:]
-            bounds = bounds[start:]
-        if not _valid_headers(headers):
+        if not headers or not _valid_headers(headers):
             continue
-        for row, box in zip(grid, bounds, strict=True):
-            body = _row_cells(row)
-            for cells, region in zip(
-                body, _row_regions(box, row, len(body)), strict=True
-            ):
-                text = _format_row(headers, cells)
-                if text:
-                    evidence.append(
-                        TableRow(f"{caption}\n{text}" if caption else text, region)
-                    )
+        edges = _column_edges(row_boxes[start], width)
+        matching_headers = (
+            previous
+            if previous is not None
+            and _same_headers(headers, previous)
+            and _same_columns(edges, previous, repeated_headers=True)
+            else None
+        )
+        if matching_headers:
+            caption = matching_headers.caption
+        rows = _numeric_rows(tuple(headers), grid[start:], bounds[start:], caption)
+        evidence.extend(rows)
+        if label and edges and rows and (not label.continued or matching_headers):
+            current_tables.append(
+                TableColumns(label.key, caption, tuple(headers), edges)
+            )
     unique = {}
     for row in evidence:
         unique.setdefault(row.text, row)
-    return list(unique.values())
+    return list(unique.values()), current_tables

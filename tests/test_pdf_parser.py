@@ -172,6 +172,195 @@ def test_stacked_subtables_keep_their_own_headers_and_percentages(
     ]
 
 
+def _draw_claim_table(
+    page: pymupdf.Page,
+    top: int,
+    caption: str,
+    rows: list[tuple[str, str, str]],
+    *,
+    edges: tuple[int, int, int, int] = (65, 170, 285, 390),
+) -> None:
+    bottom = top + 25 * len(rows)
+    for x in edges:
+        page.draw_line((x, top), (x, bottom))
+    for y in range(top, bottom + 1, 25):
+        page.draw_line((edges[0], y), (edges[-1], y))
+    if caption:
+        page.insert_text((edges[0], top - 16), caption)
+    for index, cells in enumerate(rows):
+        for x, value in zip(edges[:3], cells, strict=True):
+            page.insert_text((x + 10, top + index * 25 + 17), value)
+
+
+def test_continued_table_keeps_original_headers_and_physical_row_locations(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "continued.pdf"
+    with pymupdf.open() as document:
+        _draw_claim_table(
+            document.new_page(),
+            745,
+            "Table 2: Claim labels.",
+            [("Fold", "SUPPORTS", "All"), ("Train", "332", "809")],
+        )
+        _draw_claim_table(
+            document.new_page(),
+            110,
+            "Table 2 (continued)",
+            [("Dev", "124", "300"), ("Validation", "100", "200")],
+        )
+        _draw_claim_table(
+            document.new_page(),
+            110,
+            "Table 2 (continued): Claim labels.",
+            [("Fold", "SUPPORTS", "All"), ("Test", "65", "198")],
+        )
+        document.save(path)
+
+    paper = parse_paper_pdf(path)
+    chunks = chunk_paper_by_sentence(paper, token_counter=WordCounter(), max_tokens=20)
+    rows = [chunk for chunk in chunks if chunk.kind == "table"]
+    assert [row.section_index for row in rows] == [0, 1, 1, 2]
+    assert [row.text for row in rows] == [
+        "Table 2: Claim labels.\nFold: Train | SUPPORTS: 332 | All: 809",
+        "Table 2: Claim labels.\nFold: Dev | SUPPORTS: 124 | All: 300",
+        "Table 2: Claim labels.\nFold: Validation | SUPPORTS: 100 | All: 200",
+        "Table 2: Claim labels.\nFold: Test | SUPPORTS: 65 | All: 198",
+    ]
+    with pymupdf.open(path) as document:
+        for row, label, value in zip(
+            rows,
+            ("Train", "Dev", "Validation", "Test"),
+            ("332", "124", "100", "65"),
+            strict=True,
+        ):
+            page = document[row.section_index]
+            region = row.table_row_region
+            assert region is not None
+            box = pymupdf.Rect(
+                region.left * page.rect.width,
+                region.top * page.rect.height,
+                region.right * page.rect.width,
+                region.bottom * page.rect.height,
+            )
+            assert page.get_textbox(box).split()[:2] == [label, value]
+
+
+@pytest.mark.parametrize(
+    ("caption", "blank_page", "edges", "has_header"),
+    [
+        ("Table 3: Other results.", False, (65, 170, 285, 390), True),
+        ("", False, (65, 170, 285, 390), True),
+        ("Table 2 (continued)", False, (65, 170, 285, 390), True),
+        ("Table 2 (continued)", True, (65, 170, 285, 390), False),
+        ("Table 2 (continued)", False, (65, 215, 285, 390), False),
+        ("Table 3 (continued)", False, (65, 170, 285, 390), False),
+    ],
+)
+def test_does_not_inherit_headers_without_matching_adjacent_table(
+    tmp_path: Path,
+    caption: str,
+    blank_page: bool,
+    edges: tuple[int, int, int, int],
+    has_header: bool,
+) -> None:
+    path = tmp_path / "separate-tables.pdf"
+    with pymupdf.open() as document:
+        _draw_claim_table(
+            document.new_page(),
+            745,
+            "Table 2: Claim labels.",
+            [("Fold", "SUPPORTS", "All"), ("Train", "332", "809")],
+        )
+        if blank_page:
+            document.new_page()
+        first = (
+            ("Partition", "REFUTES", "Total") if has_header else ("Eval", "100", "200")
+        )
+        _draw_claim_table(
+            document.new_page(),
+            110,
+            caption,
+            [first, ("Dev", "124", "300")],
+            edges=edges,
+        )
+        document.save(path)
+
+    rows = [
+        paragraph.text
+        for paragraph in parse_paper_pdf(path).sections[-1].paragraphs
+        if paragraph.kind == "table"
+    ]
+    assert [row.splitlines()[-1] for row in rows] == (
+        ["Partition: Dev | REFUTES: 124 | Total: 300"] if has_header else []
+    )
+    assert all("Table 2: Claim labels." not in row for row in rows)
+
+
+def test_continuation_does_not_index_repeated_year_headers_as_data(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "annual-counts.pdf"
+    with pymupdf.open() as document:
+        for caption, data in (
+            ("Table 2: Yearly totals.", ("North", "48", "51")),
+            ("Table 2 (continued)", ("South", "71", "86")),
+        ):
+            _draw_claim_table(
+                document.new_page(), 110, caption, [("Region", "2023", "2024"), data]
+            )
+        document.save(path)
+
+    rows = [
+        paragraph.text
+        for paragraph in parse_paper_pdf(path).sections[-1].paragraphs
+        if paragraph.kind == "table"
+    ]
+    assert rows == ["Table 2: Yearly totals.\nRegion: South | 2023: 71 | 2024: 86"]
+
+
+def test_appendix_continuation_joins_wrapped_labels_before_citing_data(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "appendix.pdf"
+    with pymupdf.open() as document:
+        for caption, data, edges in (
+            (
+                "Appendix Table 2: Survey measures.",
+                ("North", "5.22", "8.36"),
+                (65, 170, 285, 390),
+            ),
+            (
+                "Appendix Table 2 continued: Survey measures.",
+                ("South", "7.19", "2.89"),
+                (52, 175, 285, 390),
+            ),
+        ):
+            _draw_claim_table(
+                document.new_page(),
+                110,
+                caption,
+                [
+                    ("Region", "Mean for", "Mean for"),
+                    ("", "First group", "Second group"),
+                    data,
+                ],
+                edges=edges,
+            )
+        document.save(path)
+
+    rows = [
+        paragraph.text
+        for section in parse_paper_pdf(path).sections
+        for paragraph in section.paragraphs
+        if paragraph.kind == "table"
+    ]
+    assert rows == [
+        "Appendix Table 2: Survey measures.\nRegion: North | Mean for First group: 5.22 | Mean for Second group: 8.36",
+        "Appendix Table 2: Survey measures.\nRegion: South | Mean for First group: 7.19 | Mean for Second group: 2.89",
+    ]
+
+
 def test_uses_filename_fallback_and_content_based_id(tmp_path: Path) -> None:
     path = tmp_path / "original.pdf"
     with pymupdf.open() as document:

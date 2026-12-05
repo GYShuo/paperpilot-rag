@@ -63,10 +63,27 @@ def test_messages_and_citation_mapping():
     assert result.estimated_total_tokens <= result.request_token_limit
 
 
-def test_context_prefers_structured_rows_from_the_table_named_in_the_question():
+@pytest.mark.parametrize(
+    ("question", "other_caption", "asked_caption"),
+    [
+        (
+            "表 2(a) 的 Dev 行 REFUTES 列是多少？",
+            "Table 20: Other.",
+            "Table 2: Results.",
+        ),
+        (
+            "附录表 2 的 Dev 行 REFUTES 列是多少？",
+            "Table 2: Other.",
+            "Appendix Table 2: Results.",
+        ),
+    ],
+)
+def test_context_prefers_structured_rows_from_the_table_named_in_the_question(
+    question, other_caption, asked_caption
+):
     plain = make_ranked(1, "Table 2. Dev 112 64.")
-    other_table = make_ranked(2, "Table 20: Other.\nFold: Dev | REFUTES: 200")
-    asked_table = make_ranked(3, "Table 2: Results.\nFold: Dev | REFUTES: 64")
+    other_table = make_ranked(2, f"{other_caption}\nFold: Dev | REFUTES: 200")
+    asked_table = make_ranked(3, f"{asked_caption}\nFold: Dev | REFUTES: 64")
     ranked = [
         plain,
         replace(
@@ -77,7 +94,7 @@ def test_context_prefers_structured_rows_from_the_table_named_in_the_question():
         ),
     ]
     result = prepare_prompt(
-        "表 2(a) 的 Dev 行 REFUTES 列是多少？",
+        question,
         ranked,
         count_words,
         ContextBudget(),

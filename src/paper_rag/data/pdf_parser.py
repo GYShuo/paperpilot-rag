@@ -6,7 +6,7 @@ from pathlib import Path
 import pymupdf
 
 from paper_rag.data.normalizer import clean_text
-from paper_rag.data.pdf_tables import extract_table_rows
+from paper_rag.data.pdf_tables import TableColumns, TableRow, extract_table_rows
 from paper_rag.schemas import PageRegion, PaperDocument, PaperParagraph, PaperSection
 
 
@@ -65,7 +65,9 @@ def _merge_lines(lines: list[_TextBlock]) -> _TextBlock:
     )
 
 
-def _page_paragraphs(page: pymupdf.Page) -> list[PaperParagraph]:
+def _page_paragraphs(
+    page: pymupdf.Page, table_rows: list[TableRow]
+) -> list[PaperParagraph]:
     midpoint = page.cropbox.width / 2
     flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
     blocks: list[_TextBlock] = []
@@ -101,7 +103,7 @@ def _page_paragraphs(page: pymupdf.Page) -> list[PaperParagraph]:
         for index, block in enumerate(ordered)
     ]
     visible = page.rect
-    for row in extract_table_rows(page):
+    for row in table_rows:
         box = (pymupdf.Rect(row.box) * page.rotation_matrix) & visible
         region = None
         if not box.is_empty:
@@ -148,9 +150,11 @@ def parse_paper_pdf(
         metadata = document.metadata or {}
         title = clean_text(metadata.get("title")) or title_fallback or path.stem
         sections: list[PaperSection] = []
+        previous_tables: list[TableColumns] = []
 
         for page_index, page in enumerate(document):
-            paragraphs = _page_paragraphs(page)
+            table_rows, previous_tables = extract_table_rows(page, previous_tables)
+            paragraphs = _page_paragraphs(page, table_rows)
             if paragraphs:
                 sections.append(
                     PaperSection(

@@ -90,7 +90,9 @@ PER_PAPER_CLAIMS = (
 )
 
 _TABLE_NUMBER = re.compile(
-    r"(?:\btable\s+|表(?:格)?\s*)(\d+[A-Za-z]?)(?![A-Za-z0-9])", re.IGNORECASE
+    r"(?P<appendix>\bappendix\s+|附录\s*)?(?:\btable\s+|表(?:格)?\s*)"
+    r"(?P<number>\d+[A-Za-z]?)(?![A-Za-z0-9])",
+    re.IGNORECASE,
 )
 _SUBTABLE = re.compile(r"\bsub[ -]?table\b|子表", re.IGNORECASE)
 _TABLE_LOOKUP = (
@@ -99,11 +101,15 @@ _TABLE_LOOKUP = (
 )
 
 
-def _matches_table(result: RankedChunkLike, number: str) -> bool:
+def _matches_table(result: RankedChunkLike, requested: re.Match[str]) -> bool:
     if result.chunk.kind != "table":
         return False
     caption = _TABLE_NUMBER.match(result.chunk.text)
-    return caption is not None and caption[1].casefold() == number
+    return (
+        caption is not None
+        and caption["number"].casefold() == requested["number"].casefold()
+        and bool(caption["appendix"]) == bool(requested["appendix"])
+    )
 
 
 def requests_table_evidence(question: str) -> bool:
@@ -172,15 +178,12 @@ def prepare_prompt(
         if cited_claims:
             system_prompt += PER_PAPER_CLAIMS
     elif cited_claims and (table := _TABLE_NUMBER.search(question)):
-        named_table = table[1].casefold()
         matching = [
-            result for result in ranked_results if _matches_table(result, named_table)
+            result for result in ranked_results if _matches_table(result, table)
         ]
         if matching:
             other = [
-                result
-                for result in ranked_results
-                if not _matches_table(result, named_table)
+                result for result in ranked_results if not _matches_table(result, table)
             ]
             ranked_results = [
                 replace(result, rank=rank)
