@@ -86,6 +86,36 @@
       "reference_answer": "LED-large 的 Evidence F1 在 Dev 列为 31.25。",
       "answer_patterns": ["^(?!.*(?<!\\d)39\\.37(?!\\d)).*(?<![\\d.])31\\.25(?!\\d)"],
       "evidence": [{"paper": "qasper", "page": 7, "quote": "Model: LED-large | Evidence F1 / Dev.: 31.25 | Evidence F1 / Test: 39.37"}]
+    },
+    {
+      "id": "qasper-table1-question-general",
+      "category": "single",
+      "papers": ["qasper"],
+      "question": "QASPER 表 1 顶部问题子表里，General 这一类的比例是多少？请用中文回答。",
+      "reference_answer": "General 问题的比例是 33.3%。",
+      "answer_patterns": ["(?<![\\d.])33\\.3\\s*[%％]", "General|一般|通用|泛化"],
+      "evidence": [{"paper": "qasper", "page": 4, "quote": "Subtable 1 Question: What datasets do they use? | Type: General | %: 33.3%"}]
+    },
+    {
+      "id": "qasper-table1-evidence-nocategory",
+      "category": "single",
+      "papers": ["qasper"],
+      "question": "QASPER 表 1 底部证据子表中的 None 这一行占比是多少？请用中文回答。",
+      "reference_answer": "None 类型的证据占 12.8%。",
+      "answer_patterns": ["(?<![\\d.])12\\.8\\s*[%％]", "None|无"],
+      "evidence": [{"paper": "qasper", "page": 4, "quote": "Evidence: N/A | Type: None | %: 12.8%"}]
+    },
+    {
+      "id": "qasper-table1-two-subtables",
+      "category": "single",
+      "papers": ["qasper"],
+      "question": "QASPER 论文表 1 中，答案类型 Abstractive 的比例是多少？证据类型 Table/Figure 的比例是多少？请分别回答。",
+      "reference_answer": "Abstractive 答案占 24.2%，Table/Figure 证据占 11.6%。",
+      "answer_patterns": ["(?:Abstractive|抽象|生成式)[^\\n%％]{0,36}24\\.2\\s*[%％]", "(?:Table\\s*/\\s*Figure|表格.{0,3}图)[^\\n%％]{0,36}11\\.6\\s*[%％]"],
+      "evidence": [
+        {"paper": "qasper", "page": 4, "quote": "Type: Abstractive | %: 24.2% | Paper: 1906.08593"},
+        {"paper": "qasper", "page": 4, "quote": "Evidence: Table 1 | Type: Table/Figure | %: 11.6%"}
+      ]
     }
   ]
 }

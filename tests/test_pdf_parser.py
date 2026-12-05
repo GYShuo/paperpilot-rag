@@ -132,6 +132,40 @@ def test_table_rows_preserve_parent_headers_for_repeated_column_names(
     )
 
 
+def test_stacked_subtables_keep_their_own_headers_and_percentages(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "stacked.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        for y in (100, 125, 168, 193, 230):
+            page.draw_line((65, y), (510, y))
+        for x in (65, 210, 375, 510):
+            page.draw_line((x, 100), (x, 230))
+        for y, question, content, kind, rate in (
+            (118, "Question", "Answer", "Type", "%"),
+            (143, "First question", "A wrapped", "Shared", "24.2%"),
+            (186, "Question", "Evidence", "Type", "%"),
+            (212, "Second question", "A source passage", "Shared", "11.6%"),
+        ):
+            for x, text in zip(
+                (75, 220, 385, 465), (question, content, kind, rate), strict=True
+            ):
+                page.insert_text((x, y), text)
+        page.insert_text((220, 156), "answer")
+        page.insert_text((65, 252), "Table 1: Examples.")
+        document.save(path)
+
+    (section,) = parse_paper_pdf(path).sections
+    rows = [
+        paragraph.text for paragraph in section.paragraphs if paragraph.kind == "table"
+    ]
+    assert rows == [
+        "Table 1: Examples.\nSubtable 1\nQuestion: First question | Answer: A wrapped answer | Type: Shared | %: 24.2%",
+        "Table 1: Examples.\nSubtable 2\nQuestion: Second question | Evidence: A source passage | Type: Shared | %: 11.6%",
+    ]
+
+
 def test_uses_filename_fallback_and_content_based_id(tmp_path: Path) -> None:
     path = tmp_path / "original.pdf"
     with pymupdf.open() as document:

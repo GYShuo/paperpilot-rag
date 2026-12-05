@@ -10,6 +10,7 @@ _NUMBER = re.compile(
     r"[+\-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
     r"(?:[eE][+\-−]?\d+|%)?"
 )
+_PERCENT_WITH_LABEL = re.compile(r"(.+?)\s+([+\-−]?(?:\d+(?:\.\d+)?|\.\d+)%)")
 Box = tuple[float, float, float, float]
 CellLines = list[tuple[float, str]]
 
@@ -130,6 +131,117 @@ def _grouped_headers(
     return (names, first_body) if found_group and all(names) else None
 
 
+def _header_labels(row: list[CellLines]) -> list[str]:
+    positions = [cell[0][0] for cell in row if cell]
+    if not positions or max(positions) - min(positions) > 3:
+        return []
+    if any(len(cell) > 1 for cell in row):
+        return []
+    return [cell[0][1] if cell else "" for cell in row]
+
+
+def _format_row(headers: list[str], cells: list[str]) -> str | None:
+    if not cells[0] or not any(_NUMBER.fullmatch(value) for value in cells[1:]):
+        return None
+    if any(" | " in cell for cell in cells):
+        return None
+    return " | ".join(
+        f"{header}: {value}"
+        for header, value in zip(headers, cells, strict=True)
+        if value
+    )
+
+
+def _valid_headers(headers: list[str]) -> bool:
+    return (
+        all(headers)
+        and len(set(map(str.casefold, headers))) == len(headers)
+        and not any(": " in header or " | " in header for header in headers)
+    )
+
+
+def _subtable_body_rows(headers: list[str], row: list[CellLines]) -> list[list[str]]:
+    rows = _row_cells(row)
+    if rows:
+        return rows
+
+    # A single percentage aligned with the row's first line can anchor
+    # wrapped prose in an adjacent answer or evidence column.
+    positions = [cell[0][0] for cell in row if cell]
+    if not positions or max(positions) - min(positions) > 3:
+        return []
+    for header, cell in zip(headers[1:], row[1:], strict=True):
+        if len(cell) == 1 and (
+            (header == "%" and _NUMBER.fullmatch(cell[0][1]))
+            or (header.endswith(" %") and _PERCENT_WITH_LABEL.fullmatch(cell[0][1]))
+        ):
+            return [[" ".join(text for _, text in entries) for entries in row]]
+    return []
+
+
+def _subtable_rows(
+    header: list[CellLines], grid: list[list[CellLines]], caption: str
+) -> list[str] | None:
+    first = _header_labels(header)
+    if not first or not first[0]:
+        return None
+    first_keys = [label.casefold() for label in first]
+    boundaries = [(0, first)]
+    for i, row in enumerate(grid, start=1):
+        labels = _header_labels(row)
+        if not labels:
+            continue
+        shared = sum(
+            bool(label) and label.casefold() == key
+            for label, key in zip(labels, first_keys, strict=True)
+        )
+        if (
+            labels[0].casefold() == first_keys[0]
+            and shared >= 2
+            and not any(_NUMBER.fullmatch(label) for label in labels)
+        ):
+            boundaries.append((i, labels))
+    if len(boundaries) == 1:
+        return None
+
+    evidence = []
+    ends = [index - 1 for index, _ in boundaries[1:]] + [len(grid)]
+    for number, ((start, labels), end) in enumerate(
+        zip(boundaries, ends, strict=True), 1
+    ):
+        band = grid[start:end]
+        occupied = [
+            i for i, label in enumerate(labels) if label or any(row[i] for row in band)
+        ]
+        headers = [labels[i] for i in occupied]
+        if not _valid_headers(headers):
+            continue
+        for row in band:
+            for values in _subtable_body_rows(headers, [row[i] for i in occupied]):
+                fields: list[tuple[str, str]] = []
+                # The grid may merge a category and its percent into one cell.
+                # Split only a labeled value with an explicit trailing percent.
+                for label, value in zip(headers, values, strict=True):
+                    pair = (
+                        _PERCENT_WITH_LABEL.fullmatch(value)
+                        if label.endswith(" %")
+                        else None
+                    )
+                    if pair:
+                        fields.extend(
+                            ((label.removesuffix(" %"), pair[1]), ("%", pair[2]))
+                        )
+                    else:
+                        fields.append((label, value))
+                keys = [key for key, _ in fields]
+                if not _valid_headers(keys):
+                    continue
+                text = _format_row(keys, [cell for _, cell in fields])
+                if text:
+                    evidence.append(f"Subtable {number}\n{text}")
+    return [f"{caption}\n{row}" if caption else row for row in evidence]
+
+
 def extract_table_rows(page: pymupdf.Page) -> list[str]:
     """Read numeric tables using cell boundaries and the page's words."""
     try:
@@ -152,6 +264,11 @@ def extract_table_rows(page: pymupdf.Page) -> list[str]:
         row_boxes = [row.cells for row in data_rows]
         grid = [[_cell_lines(cell, words) for cell in row] for row in row_boxes]
         if any(len(row) != len(header_cells) for row in grid):
+            continue
+        caption = _table_caption(page, table.bbox)
+        subtables = _subtable_rows(header_cells, grid, caption)
+        if subtables is not None:
+            evidence.extend(subtables)
             continue
         # The detected grid can include a thin, entirely empty separator column.
         occupied = [
@@ -176,26 +293,11 @@ def extract_table_rows(page: pymupdf.Page) -> list[str]:
                 continue
             headers, start = grouped
             grid = grid[start:]
-        if not all(headers) or len({header.casefold() for header in headers}) != len(
-            headers
-        ):
+        if not _valid_headers(headers):
             continue
-        if any(": " in header or " | " in header for header in headers):
-            continue
-        caption = _table_caption(page, table.bbox)
         for row in grid:
             for cells in _row_cells(row):
-                if not cells[0] or not any(
-                    _NUMBER.fullmatch(value) for value in cells[1:]
-                ):
-                    continue
-                if any(" | " in cell for cell in cells):
-                    continue
-                fields = (
-                    f"{header}: {value}"
-                    for header, value in zip(headers, cells, strict=True)
-                    if value
-                )
-                text = " | ".join(fields)
-                evidence.append(f"{caption}\n{text}" if caption else text)
+                text = _format_row(headers, cells)
+                if text:
+                    evidence.append(f"{caption}\n{text}" if caption else text)
     return list(dict.fromkeys(evidence))
