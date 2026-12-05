@@ -192,8 +192,13 @@ def _draw_claim_table(
             page.insert_text((x + 10, top + index * 25 + 17), value)
 
 
+@pytest.mark.parametrize(
+    "continuation",
+    ["Table 2 (continued)", "Table 2. (continued)", "Continued from previous page"],
+)
 def test_continued_table_keeps_original_headers_and_physical_row_locations(
     tmp_path: Path,
+    continuation: str,
 ) -> None:
     path = tmp_path / "continued.pdf"
     with pymupdf.open() as document:
@@ -206,7 +211,7 @@ def test_continued_table_keeps_original_headers_and_physical_row_locations(
         _draw_claim_table(
             document.new_page(),
             110,
-            "Table 2 (continued)",
+            continuation,
             [("Dev", "124", "300"), ("Validation", "100", "200")],
         )
         _draw_claim_table(
@@ -317,6 +322,62 @@ def test_continuation_does_not_index_repeated_year_headers_as_data(
         if paragraph.kind == "table"
     ]
     assert rows == ["Table 2: Yearly totals.\nRegion: South | 2023: 71 | 2024: 86"]
+
+
+@pytest.mark.parametrize(("first_top", "second_top"), [(210, 110), (745, 310)])
+def test_continuation_without_table_number_requires_page_boundary(
+    tmp_path: Path, first_top: int, second_top: int
+) -> None:
+    path = tmp_path / "unlinked-continuation.pdf"
+    with pymupdf.open() as document:
+        _draw_claim_table(
+            document.new_page(),
+            first_top,
+            "Table 2: Claim labels.",
+            [("Fold", "SUPPORTS", "All"), ("Train", "332", "809")],
+        )
+        _draw_claim_table(
+            document.new_page(),
+            second_top,
+            "Continued from previous page",
+            [("Dev", "124", "300"), ("Test", "65", "198")],
+        )
+        document.save(path)
+
+    section = parse_paper_pdf(path).sections[-1]
+    assert all(paragraph.kind == "text" for paragraph in section.paragraphs)
+    assert any("Dev" in paragraph.text for paragraph in section.paragraphs)
+
+
+def test_continuation_without_table_number_rejects_two_possible_previous_tables(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "ambiguous-continuation.pdf"
+    with pymupdf.open() as document:
+        first_page = document.new_page()
+        _draw_claim_table(
+            first_page,
+            655,
+            "Table 1: Counts.",
+            [("Fold", "SUPPORTS", "All"), ("Train", "332", "809")],
+        )
+        _draw_claim_table(
+            first_page,
+            750,
+            "Table 2: Other counts.",
+            [("Fold", "REFUTES", "Total"), ("Train", "38", "809")],
+        )
+        _draw_claim_table(
+            document.new_page(),
+            110,
+            "Continued from previous page",
+            [("Dev", "124", "300"), ("Test", "65", "198")],
+        )
+        document.save(path)
+
+    sections = parse_paper_pdf(path).sections
+    assert len([p for p in sections[0].paragraphs if p.kind == "table"]) == 2
+    assert all(p.kind == "text" for p in sections[1].paragraphs)
 
 
 def test_appendix_continuation_joins_wrapped_labels_before_citing_data(

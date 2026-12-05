@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain, pairwise
 from math import isclose
 
@@ -9,8 +9,11 @@ from paper_rag.data.normalizer import clean_text
 
 _CAPTION = re.compile(
     r"^(?P<appendix>Appendix\s+)?Table\s+(?P<number>\d+[a-z]?|[ivxlcdm]+)\s*"
-    r"(?:(?P<continued>\(\s*continued\s*\)|continued(?=\s*(?:[:.]|$)))|[:.])",
+    r"(?:(?:[.:|–—-]\s*)?(?P<continued>\(\s*continued\s*\)|continued(?=\s*(?:[:.]|$)))|[:.])",
     re.IGNORECASE,
+)
+_CONTINUED_FROM_PREVIOUS_PAGE = re.compile(
+    r"(?:Table\s+)?continued\s+from\s+(?:the\s+)?previous\s+page", re.IGNORECASE
 )
 _NUMBER = re.compile(
     r"[+\-−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
@@ -41,11 +44,12 @@ class TableColumns:
     caption: str
     headers: tuple[str, ...]
     edges: tuple[tuple[float, float], ...]
+    ends_near_bottom: bool
 
 
 @dataclass(frozen=True)
 class _Caption:
-    key: tuple[bool, str]
+    key: tuple[bool, str] | None
     text: str
     continued: bool
 
@@ -114,15 +118,19 @@ def _table_caption(
 ) -> _Caption | None:
     candidates = []
     for x0, y0, x1, y1, raw, _, kind in blocks:
+        if kind != 0:
+            continue
         text = clean_text(raw.replace("\n", " "))
         match = _CAPTION.match(text)
-        if kind != 0 or match is None:
+        if match is None and not _CONTINUED_FROM_PREVIOUS_PAGE.fullmatch(
+            text.strip("().: ")
+        ):
             continue
 
         caption_box = (x0, y0, x1, y1)
         distance = _caption_gap(bbox, caption_box)
-        continued = bool(match["continued"])
-        if distance > 150:
+        continued = match is None or bool(match["continued"])
+        if distance > 150 or (match is None and (y1 > bbox[1] + 3 or distance > 48)):
             continue
         if (
             continued
@@ -130,9 +138,23 @@ def _table_caption(
             != 1
         ):
             continue
-        key = (bool(match["appendix"]), match["number"].casefold())
-        candidates.append((distance, text, _Caption(key, text, continued)))
-    return min(candidates, key=lambda item: item[:2])[2] if candidates else None
+        key = (bool(match["appendix"]), match["number"].casefold()) if match else None
+        candidates.append((distance, key is None, text, _Caption(key, text, continued)))
+    return min(candidates, key=lambda item: item[:3])[3] if candidates else None
+
+
+def _previous_table(
+    caption: _Caption | None, tables: list[TableColumns], starts_near_top: bool
+) -> TableColumns | None:
+    if caption is None or not caption.continued:
+        return None
+    if caption.key is not None:
+        matches = [table for table in tables if table.key == caption.key]
+    elif starts_near_top:
+        matches = [table for table in tables if table.ends_near_bottom]
+    else:
+        return None
+    return matches[0] if len(matches) == 1 else None
 
 
 def _grouped_headers(
@@ -442,20 +464,23 @@ def extract_table_rows(
     table_boxes = [table.bbox for table in tables]
     blocks = page.get_text("blocks")
     width = page.cropbox.width
+    height = page.cropbox.height
+    top_boundary = height * 0.25
+    one_table_near_top = sum(box[1] <= top_boundary for box in table_boxes) == 1
     for table in tables:
         label = _table_caption(blocks, table.bbox, table_boxes)
         caption = label.text if label else ""
-        matches = [
-            source
-            for source in previous_tables
-            if label and label.continued and label.key == source.key
-        ]
-        previous = matches[0] if len(matches) == 1 else None
+        ends_near_bottom = table.bbox[3] >= height * 0.75
+        previous = _previous_table(
+            label, previous_tables, one_table_near_top and table.bbox[1] <= top_boundary
+        )
         if previous is not None:
             continued = _continued_rows(table, words, width, previous)
             if continued:
                 evidence.extend(continued)
-                current_tables.append(previous)
+                current_tables.append(
+                    replace(previous, ends_near_bottom=ends_near_bottom)
+                )
                 continue
 
         header_boxes = table.header.cells
@@ -513,13 +538,17 @@ def extract_table_rows(
             and _same_columns(edges, previous, repeated_headers=True)
             else None
         )
+        key = None
         if matching_headers:
             caption = matching_headers.caption
+            key = matching_headers.key
+        elif label and not label.continued:
+            key = label.key
         rows = _numeric_rows(tuple(headers), grid[start:], bounds[start:], caption)
         evidence.extend(rows)
-        if label and edges and rows and (not label.continued or matching_headers):
+        if key and edges and rows:
             current_tables.append(
-                TableColumns(label.key, caption, tuple(headers), edges)
+                TableColumns(key, caption, tuple(headers), edges, ends_near_bottom)
             )
     unique = {}
     for row in evidence:
