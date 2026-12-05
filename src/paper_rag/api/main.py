@@ -116,6 +116,7 @@ class CitationResponse(BaseModel):
     text: str
     kind: Literal["text", "table"] = "text"
     location_url: str | None = None
+    ocr: bool = False
 
 
 class ClaimCitationResponse(BaseModel):
@@ -530,6 +531,7 @@ def create_app(
                     text=chunk.text,
                     kind=chunk.kind,
                     location_url=location_url,
+                    ocr=chunk.ocr,
                 )
             )
 

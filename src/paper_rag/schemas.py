@@ -33,6 +33,7 @@ class PaperSection(BaseModel):
     section_index: int
     section_name: str
     paragraphs: list[PaperParagraph] = Field(default_factory=list)
+    ocr: bool = False
 
 
 class FigureTable(BaseModel):
@@ -142,6 +143,7 @@ class SentenceTokenChunk(BaseModel):
     sentence_count: int
     kind: Literal["text", "table"] = "text"
     table_row_region: PageRegion | None = None
+    ocr: bool = False
 
     # True when this chunk contains one sentence exceeding
     # the normal token budget.

@@ -138,6 +138,7 @@ def _create_chunk(
     token_count: int,
     sentence_count: int,
     oversize_sentence: bool,
+    ocr: bool,
 ) -> SentenceTokenChunk:
     """Create a chunk with its source metadata."""
 
@@ -152,6 +153,7 @@ def _create_chunk(
         token_count=token_count,
         sentence_count=sentence_count,
         oversize_sentence=oversize_sentence,
+        ocr=ocr,
     )
 
 
@@ -221,6 +223,7 @@ def chunk_paper_by_sentence(
                             paper=paper,
                             section_index=section_index,
                             section_name=section_name,
+                            ocr=section.ocr,
                             chunk_index=chunk_index,
                             text=current_text,
                             spans=current_spans,
@@ -276,6 +279,7 @@ def chunk_paper_by_sentence(
                             paper=paper,
                             section_index=section_index,
                             section_name=section_name,
+                            ocr=section.ocr,
                             chunk_index=chunk_index,
                             text=current_text,
                             spans=current_spans,
@@ -300,6 +304,7 @@ def chunk_paper_by_sentence(
                     paper=paper,
                     section_index=section_index,
                     section_name=section_name,
+                    ocr=section.ocr,
                     chunk_index=chunk_index,
                     text=current_text,
                     spans=current_spans,
@@ -322,6 +327,7 @@ def chunk_paper_by_sentence(
                 paper=paper,
                 section_index=section_index,
                 section_name=section_name,
+                ocr=section.ocr,
                 chunk_index=chunk_index,
                 text=paragraph.text,
                 spans=[

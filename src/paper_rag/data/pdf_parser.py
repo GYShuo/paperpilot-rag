@@ -5,13 +5,14 @@ from pathlib import Path
 
 import pymupdf
 
+from paper_rag.data.local_ocr import OCRError, OCRUnavailable, recognize_raster_page
 from paper_rag.data.normalizer import clean_text
 from paper_rag.data.pdf_tables import TableColumns, TableRow, extract_table_rows
 from paper_rag.schemas import PageRegion, PaperDocument, PaperParagraph, PaperSection
 
 
 class PaperPDFError(ValueError):
-    """A PDF cannot be imported as a text-based paper."""
+    """A PDF cannot be imported as a paper."""
 
 
 @dataclass(frozen=True)
@@ -151,20 +152,37 @@ def parse_paper_pdf(
         title = clean_text(metadata.get("title")) or title_fallback or path.stem
         sections: list[PaperSection] = []
         previous_tables: list[TableColumns] = []
+        missing_ocr = None
+        saw_raster = False
 
         for page_index, page in enumerate(document):
             table_rows, previous_tables = extract_table_rows(page, previous_tables)
             paragraphs = _page_paragraphs(page, table_rows)
+            ocr = False
+            if not paragraphs and page.get_image_info():
+                saw_raster = True
+                try:
+                    paragraphs = recognize_raster_page(page)
+                    ocr = True
+                except OCRUnavailable as exc:
+                    missing_ocr = exc
+                except OCRError as exc:
+                    raise PaperPDFError(f"第 {page_index + 1} 页：{exc}") from exc
             if paragraphs:
                 sections.append(
                     PaperSection(
                         section_index=page_index,
                         section_name=f"Page {page_index + 1}",
                         paragraphs=paragraphs,
+                        ocr=ocr,
                     )
                 )
 
     if not sections:
+        if missing_ocr is not None:
+            raise PaperPDFError(str(missing_ocr)) from missing_ocr
+        if saw_raster:
+            raise PaperPDFError("扫描页没有可用文字。请检查图片清晰度和 OCR 语言设置。")
         raise PaperPDFError(f"PDF has no extractable text: {path.name}")
 
     return PaperDocument(

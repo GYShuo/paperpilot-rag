@@ -200,6 +200,107 @@ def test_location_marker_covers_the_requested_region_of_a_rotated_pdf():
     assert image.pixel(x, y) == (255, 0, 0)
 
 
+@pytest.mark.parametrize("filename", ["scan.pdf", "screenshot.png"])
+def test_raster_table_import_cites_the_ocr_row_and_original_page(
+    workspace, monkeypatch, tmp_path, filename
+):
+    client, _, complete = workspace
+    # The executable emits OCR coordinates for the same pixels sent by the app.
+    tesseract = tmp_path / "tesseract"
+    tesseract.write_text(
+        """#!/usr/bin/env python3
+import struct
+import sys
+
+width, height = struct.unpack(">II", sys.stdin.buffer.read()[16:24])
+print("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext")
+for row, y in enumerate((52, 92, 132), 1):
+    for column, x in enumerate((52, 170, 260), 1):
+        words = (("Fold", "NOINFO", "Total"), ("Dev", "112", "300"), ("Test", "65", "198"))
+        score = 24 if (row, column) == (3, 2) else 97
+        if (row, column) == (1, 2) and width > 1600:
+            score = 61
+        values = (5, 1, row, 1, 1, column, width*x//360, height*y//200,
+                  width*38//360, height*12//200, score, words[row-1][column-1])
+        print(*values, sep="\t")
+""",
+        encoding="utf-8",
+    )
+    tesseract.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    with pymupdf.open() as vector:
+        page = vector.new_page(width=360, height=200)
+        for y in (40, 80, 120, 160):
+            page.draw_line((40, y), (330, y))
+        for x in (40, 155, 245, 330):
+            page.draw_line((x, 40), (x, 160))
+        for y, row in zip(
+            (64, 104, 144),
+            (("Fold", "NOINFO", "Total"), ("Dev", "112", "300"), ("Test", "65", "198")),
+            strict=True,
+        ):
+            for x, value in zip((52, 170, 260), row, strict=True):
+                page.insert_text((x, y), value)
+        png = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False).tobytes("png")
+    with pymupdf.open() as scan:
+        page = scan.new_page(width=360, height=200)
+        page.insert_image(page.rect, stream=png)
+        assert not page.get_text()
+        pdf = scan.tobytes()
+
+    uploaded = client.post(
+        "/paper-imports",
+        files={"file": (filename, pdf if filename.endswith(".pdf") else png)},
+    )
+    assert uploaded.status_code == 202, uploaded.text
+    paper_id = uploaded.json()["paper_id"]
+    wait_for_job(client, paper_id, "ready")
+
+    row = "Fold: Dev | NOINFO: 112 | Total: 300"
+
+    def answer(**kwargs):
+        prompt = kwargs["messages"][1]["content"]
+        match = re.search(r"(?m)^\[(E\d+)\][^\n]*OCR[^\n]*\n" + re.escape(row), prompt)
+        assert match is not None
+        assert "NOINFO: 65" not in prompt
+        return model_response(
+            claims=[
+                {
+                    "text": "The OCR row lists 112 claims.",
+                    "citations": [{"evidence_id": match[1], "quote": "112"}],
+                }
+            ]
+        )
+
+    complete.side_effect = answer
+    response = client.post(
+        "/ask",
+        json={"question": "What is the Dev NOINFO count?", "paper_ids": [paper_id]},
+    )
+    assert response.status_code == 200, response.text
+    (citation,) = response.json()["citations"]
+    assert citation["ocr"] is True
+    assert citation["kind"] == "table"
+    assert citation["page_number"] == 1
+    assert citation["text"] == row
+    location = citation["location_url"]
+    assert location and "page=1" in location
+    boxes = httpx.URL(location).params["box"].split(",")
+    assert tuple(map(float, boxes)) == pytest.approx(
+        (40 / 360, 80 / 200, 330 / 360, 120 / 200), abs=0.005
+    )
+    preview = client.get(location)
+    assert preview.status_code == 200
+    assert 'id="row-marker"' in preview.text
+    original = client.get(citation["source_url"])
+    assert original.headers["content-type"] == "application/pdf"
+    if filename.endswith(".pdf"):
+        assert original.content == pdf
+    with pymupdf.open(stream=original.content, filetype="pdf") as source:
+        assert source.page_count == 1
+        assert not source[0].get_text()
+
+
 @pytest.mark.parametrize(
     ("translation", "expected"),
     [
@@ -503,6 +604,10 @@ def test_serves_the_chinese_workspace():
     assert response.status_code == 200
     assert response.url.path == "/workspace"
     assert 'data-question="所选论文的用户实验各有多少名参与者？"' in response.text
+    assert (
+        'accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"'
+        in response.text
+    )
     assert image.status_code == 200
     assert image.headers["content-type"] == "image/webp"
 

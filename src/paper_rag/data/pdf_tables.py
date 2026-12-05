@@ -113,8 +113,8 @@ def _caption_gap(table: Box, caption: Box) -> float:
     return max(y0 - table[3], table[1] - y1, 0.0)
 
 
-def _table_caption(
-    blocks: list[tuple], bbox: Box, table_boxes: list[Box]
+def find_table_caption(
+    blocks: list[tuple], bbox: Box, table_boxes: list[Box], *, assign_once: bool = False
 ) -> _Caption | None:
     candidates = []
     for x0, y0, x1, y1, raw, _, kind in blocks:
@@ -132,11 +132,9 @@ def _table_caption(
         continued = match is None or bool(match["continued"])
         if distance > 150 or (match is None and (y1 > bbox[1] + 3 or distance > 48)):
             continue
-        if (
-            continued
-            and sum(_caption_gap(box, caption_box) <= distance for box in table_boxes)
-            != 1
-        ):
+        if (continued or assign_once) and sum(
+            _caption_gap(box, caption_box) <= distance for box in table_boxes
+        ) != 1:
             continue
         key = (bool(match["appendix"]), match["number"].casefold()) if match else None
         candidates.append((distance, key is None, text, _Caption(key, text, continued)))
@@ -222,8 +220,14 @@ def _header_labels(row: list[CellLines]) -> list[str]:
     return [cell[0][1] if cell else "" for cell in row]
 
 
-def _format_row(headers: tuple[str, ...] | list[str], cells: list[str]) -> str | None:
-    if not cells[0] or not any(_NUMBER.fullmatch(value) for value in cells[1:]):
+def format_table_row(
+    headers: tuple[str, ...] | list[str],
+    cells: list[str],
+    *,
+    numeric_columns: bool = False,
+) -> str | None:
+    numbers = map(_NUMBER.fullmatch, cells[1:])
+    if not cells[0] or not (all(numbers) if numeric_columns else any(numbers)):
         return None
     if any(" | " in cell for cell in cells):
         return None
@@ -234,7 +238,7 @@ def _format_row(headers: tuple[str, ...] | list[str], cells: list[str]) -> str |
     )
 
 
-def _valid_headers(headers: list[str]) -> bool:
+def valid_table_headers(headers: list[str]) -> bool:
     return (
         all(headers)
         and len(set(map(str.casefold, headers))) == len(headers)
@@ -315,7 +319,7 @@ def _subtable_rows(
             i for i, label in enumerate(labels) if label or any(row[i] for row in band)
         ]
         headers = [labels[i] for i in occupied]
-        if not _valid_headers(headers):
+        if not valid_table_headers(headers):
             continue
         for row, box in zip(band, bounds[start:end], strict=True):
             columns = [row[i] for i in occupied]
@@ -339,9 +343,9 @@ def _subtable_rows(
                     else:
                         fields.append((label, value))
                 keys = [key for key, _ in fields]
-                if not _valid_headers(keys):
+                if not valid_table_headers(keys):
                     continue
-                text = _format_row(keys, [cell for _, cell in fields])
+                text = format_table_row(keys, [cell for _, cell in fields])
                 if text:
                     subtable = f"Subtable {number}\n{text}"
                     evidence.append(
@@ -362,7 +366,7 @@ def _numeric_rows(
     for row, box in zip(grid, bounds, strict=True):
         body = _row_cells(row)
         for cells, region in zip(body, _row_regions(box, row, len(body)), strict=True):
-            text = _format_row(headers, cells)
+            text = format_table_row(headers, cells)
             if text:
                 evidence.append(
                     TableRow(f"{caption}\n{text}" if caption else text, region)
@@ -424,7 +428,7 @@ def _continued_rows(
     first = _row_cells(grid[0])
     repeats_header = len(first) == 1 and _same_headers(first[0], previous)
     if not repeats_header and (
-        not first or not all(_format_row(previous.headers, row) for row in first)
+        not first or not all(format_table_row(previous.headers, row) for row in first)
     ):
         return []
     if table.header.external:
@@ -432,7 +436,11 @@ def _continued_rows(
         header = _header_labels(
             [_cell_lines(table.header.cells[i], words) for i in occupied]
         )
-        if header and _valid_headers(header) and not _same_headers(header, previous):
+        if (
+            header
+            and valid_table_headers(header)
+            and not _same_headers(header, previous)
+        ):
             return []
     start = int(repeats_header)
     return _numeric_rows(
@@ -468,7 +476,7 @@ def extract_table_rows(
     top_boundary = height * 0.25
     one_table_near_top = sum(box[1] <= top_boundary for box in table_boxes) == 1
     for table in tables:
-        label = _table_caption(blocks, table.bbox, table_boxes)
+        label = find_table_caption(blocks, table.bbox, table_boxes)
         caption = label.text if label else ""
         ends_near_bottom = table.bbox[3] >= height * 0.75
         previous = _previous_table(
@@ -515,7 +523,7 @@ def extract_table_rows(
                 and any(_NUMBER.fullmatch(value) for value in headers[1:])
             ):
                 continue
-            if not _valid_headers(headers) and len(grid) > 1:
+            if not valid_table_headers(headers) and len(grid) > 1:
                 headers = _wrapped_headers(headers, grid[0])
                 start = 1
         else:
@@ -528,7 +536,7 @@ def extract_table_rows(
             if grouped is None:
                 continue
             headers, start = grouped
-        if not headers or not _valid_headers(headers):
+        if not headers or not valid_table_headers(headers):
             continue
         edges = _column_edges(row_boxes[start], width)
         matching_headers = (

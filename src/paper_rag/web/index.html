@@ -172,9 +172,9 @@
 <div class="layout">
   <aside class="library open" id="library" aria-labelledby="library-title">
     <h2 id="library-title">论文库</h2>
-    <input type="file" id="pdfs" accept=".pdf,application/pdf" multiple hidden>
+    <input type="file" id="paper-files" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" multiple hidden>
     <button class="button drop" id="upload" type="button">
-      ＋ 上传 PDF <span>点击选择，或将 PDF 拖到这里</span>
+      ＋ 上传 PDF 或截图 <span>支持 PDF、PNG、JPEG，可拖放</span>
     </button>
     <p id="upload-note" class="feedback" role="status" hidden></p>
     <div id="import-jobs" class="import-list" aria-label="导入任务" hidden></div>
@@ -346,7 +346,7 @@
       retry.addEventListener("click", refreshPapers);
       list.append(retry);
     } else if (!papers.length) {
-      const message = visible.length ? "没有匹配的论文。" : "上传 PDF 后可以开始提问。";
+      const message = visible.length ? "没有匹配的论文。" : "上传 PDF 或截图后可以开始提问。";
       list.append(element("p", message, "feedback"));
     }
     for (const paper of papers) {
@@ -519,7 +519,7 @@
         get("filter").value = "";
         renderPapers();
       }
-      const summary = submitted ? `已提交 ${submitted} 篇论文。` : "";
+      const summary = submitted ? `已提交 ${submitted} 个文件。` : "";
       uploadNote([summary, ...problems].filter(Boolean).join(" "), problems.length > 0);
       await refreshImports();
     } finally {
@@ -555,7 +555,7 @@
       const isTable = citation.kind === "table";
       const locationUrl = isTable ? citation.location_url : null;
       const location = page ? `${title} · 第 ${page} 页` : title;
-      const label = isTable ? `${location} · 表格行` : location;
+      const label = [location, isTable && "表格行", citation.ocr && "OCR 转录"].filter(Boolean).join(" · ");
       details.append(
         element("summary", `[${id}] ${label}`),
         element("p", citation.text || "", isTable ? "table-row" : ""),
@@ -657,8 +657,8 @@
     state.selected.clear();
     renderPapers();
   });
-  get("upload").addEventListener("click", () => get("pdfs").click());
-  get("pdfs").addEventListener("change", (event) => {
+  get("upload").addEventListener("click", () => get("paper-files").click());
+  get("paper-files").addEventListener("change", (event) => {
     const files = [...event.target.files];
     event.target.value = "";
     void upload(files);

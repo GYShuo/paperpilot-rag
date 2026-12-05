@@ -64,6 +64,8 @@ class EvidenceBlock:
             label = f"Paper: {self.paper_title} | {label}"
         if self.chunk.kind == "table":
             label += " | Table row (column: value)"
+        if self.chunk.ocr:
+            label += " | OCR transcription"
         return f"[{self.evidence_id}] {label}\n{self.chunk.text}"
 
 

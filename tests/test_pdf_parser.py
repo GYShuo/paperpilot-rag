@@ -1,4 +1,5 @@
 from pathlib import Path
+from shutil import which
 
 import pymupdf
 import pytest
@@ -446,6 +447,46 @@ def test_rejects_pdf_without_extractable_text(tmp_path: Path) -> None:
 
     with pytest.raises(PaperPDFError, match="no extractable text"):
         parse_paper_pdf(path)
+
+
+@pytest.mark.skipif(which("tesseract") is None, reason="requires local Tesseract")
+@pytest.mark.parametrize("vertical_rules", [True, False])
+def test_reads_numbers_inside_ruled_cells_with_real_ocr(
+    tmp_path: Path, monkeypatch, vertical_rules: bool
+) -> None:
+    monkeypatch.setenv("PAPERPILOT_OCR_LANGUAGES", "eng")
+    path = tmp_path / "claim-labels-scan.pdf"
+    with pymupdf.open() as vector:
+        page = vector.new_page(width=460, height=300)
+        page.insert_text((40, 38), "Table 2: Claim labels", fontsize=16)
+        for y in (68, 112, 156, 200):
+            page.draw_line((40, y), (420, y))
+        if vertical_rules:
+            for x in (40, 170, 300, 420):
+                page.draw_line((x, 68), (x, 200))
+        for y, row in zip(
+            (95, 139, 183),
+            (
+                ("Fold", "REFUTES", "Total"),
+                ("Dev", "124", "300"),
+                ("Test", "65", "198"),
+            ),
+            strict=True,
+        ):
+            for x, value in zip((52, 182, 312), row, strict=True):
+                page.insert_text((x, y), value, fontsize=16)
+        pixels = page.get_pixmap(matrix=pymupdf.Matrix(2, 2)).tobytes("png")
+    with pymupdf.open() as scan:
+        page = scan.new_page(width=460, height=300)
+        page.insert_image(page.rect, stream=pixels)
+        scan.save(path)
+
+    (section,) = parse_paper_pdf(path).sections
+    assert section.ocr
+    assert [p.text for p in section.paragraphs if p.kind == "table"] == [
+        "Table 2: Claim labels\nFold: Dev | REFUTES: 124 | Total: 300",
+        "Table 2: Claim labels\nFold: Test | REFUTES: 65 | Total: 198",
+    ]
 
 
 @pytest.mark.parametrize("contents", [b"", b"not a PDF"])
