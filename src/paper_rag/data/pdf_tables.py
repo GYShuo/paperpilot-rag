@@ -1,4 +1,5 @@
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from itertools import chain, pairwise
 from math import isclose
@@ -147,7 +148,7 @@ def numbered_table_caption_key(text: str) -> tuple[bool, str] | None:
     return bool(match["appendix"]), match["number"].casefold()
 
 
-def _previous_table(
+def find_previous_table(
     caption: _Caption | None, tables: list[TableColumns], starts_near_top: bool
 ) -> TableColumns | None:
     if caption is None or not caption.continued:
@@ -392,18 +393,17 @@ def _column_edges(
     return tuple((box[0] / width, box[2] / width) for box in boxes if box is not None)
 
 
-def _same_columns(
+def same_table_columns(
     edges: tuple[tuple[float, float], ...],
     previous: TableColumns,
     *,
-    repeated_headers: bool = False,
+    variable_outer_edges: bool = False,
 ) -> bool:
     new_edges = tuple(chain.from_iterable(edges))
     old_edges = tuple(chain.from_iterable(previous.edges))
     tolerance = 0.008
-    if repeated_headers:
-        # Complete matching headings corroborate the layout. The outside
-        # edges of a borderless grid follow its longest row labels or values.
+    if variable_outer_edges:
+        # The outside edges of a borderless grid follow its longest labels or values.
         new_edges, old_edges = new_edges[1:-1], old_edges[1:-1]
         tolerance = 0.012
     return len(new_edges) == len(old_edges) and all(
@@ -412,7 +412,7 @@ def _same_columns(
     )
 
 
-def _same_headers(headers: list[str], previous: TableColumns) -> bool:
+def same_table_headers(headers: Sequence[str], previous: TableColumns) -> bool:
     return tuple(map(str.casefold, headers)) == tuple(
         map(str.casefold, previous.headers)
     )
@@ -430,13 +430,15 @@ def _continued_rows(
         return []
     occupied = [i for i in range(len(grid[0])) if any(row[i] for row in grid)]
     if not all(
-        _same_columns(_column_edges([row.cells[i] for i in occupied], width), previous)
+        same_table_columns(
+            _column_edges([row.cells[i] for i in occupied], width), previous
+        )
         for row in rows
     ):
         return []
     grid = [[row[i] for i in occupied] for row in grid]
     first = _row_cells(grid[0])
-    repeats_header = len(first) == 1 and _same_headers(first[0], previous)
+    repeats_header = len(first) == 1 and same_table_headers(first[0], previous)
     if not repeats_header and (
         not first or not all(format_table_row(previous.headers, row) for row in first)
     ):
@@ -449,7 +451,7 @@ def _continued_rows(
         if (
             header
             and valid_table_headers(header)
-            and not _same_headers(header, previous)
+            and not same_table_headers(header, previous)
         ):
             return []
     start = int(repeats_header)
@@ -489,7 +491,7 @@ def extract_table_rows(
         label = find_table_caption(blocks, table.bbox, table_boxes)
         caption = label.text if label else ""
         ends_near_bottom = table.bbox[3] >= height * 0.75
-        previous = _previous_table(
+        previous = find_previous_table(
             label, previous_tables, one_table_near_top and table.bbox[1] <= top_boundary
         )
         if previous is not None:
@@ -552,8 +554,8 @@ def extract_table_rows(
         matching_headers = (
             previous
             if previous is not None
-            and _same_headers(headers, previous)
-            and _same_columns(edges, previous, repeated_headers=True)
+            and same_table_headers(headers, previous)
+            and same_table_columns(edges, previous, variable_outer_edges=True)
             else None
         )
         key = None

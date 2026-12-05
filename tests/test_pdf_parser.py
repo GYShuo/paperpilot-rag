@@ -494,6 +494,86 @@ def test_reads_numbers_inside_table_cells_with_real_ocr(
     ]
 
 
+@pytest.mark.parametrize(
+    ("caption", "shift", "gap", "linked"),
+    [
+        ("Table 2 (continued)", 0, False, True),
+        ("Continued from previous page", 0, False, True),
+        ("Table 3 (continued)", 0, False, False),
+        ("More results", 0, False, False),
+        ("Table 2 (continued)", 45, False, False),
+        ("Table 2 (continued)", 0, True, False),
+    ],
+)
+def test_headerless_ocr_continuation_requires_a_marker_and_matching_columns(
+    tmp_path: Path, monkeypatch, caption: str, shift: int, gap: bool, linked: bool
+) -> None:
+    width, height = 400, 400
+
+    def words(lines):
+        return [
+            local_ocr._Word(
+                value, (x, y, x + 6 * len(value), y + 12), (str(y), "1", "1"), 95
+            )
+            for y, cells in lines
+            for x, value in cells
+        ]
+
+    first = words(
+        [
+            (270, [(24, "Table 2: Claim labels")]),
+            (294, [(24, "Fold"), (140, "REFUTES"), (240, "Total")]),
+            (320, [(24, "Dev"), (140, "124"), (240, "300")]),
+            (346, [(24, "Test"), (140, "198"), (240, "520")]),
+        ]
+    )
+    second = words(
+        [
+            (18, [(24, caption)]),
+            (44, [(24, "East"), (140 + shift, "142"), (240, "609")]),
+            (70, [(24, "West"), (140 + shift, "213"), (240, "814")]),
+        ]
+    )
+    # The raster is blank because this test supplies the OCR engine's words.
+    raster = BytesIO()
+    Image.new("L", (width, height), 255).save(raster, format="PNG")
+    scans = iter((first, second))
+
+    def recognize(_png, *, sparse):
+        if sparse:
+            return second
+        return next(scans)
+
+    monkeypatch.setattr(local_ocr, "_recognize", recognize)
+    path = tmp_path / "continued-scan.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=width / 4, height=height / 4)
+        page.insert_image(page.rect, stream=raster.getvalue())
+        if gap:
+            document.new_page()
+        page = document.new_page(width=width / 4, height=height / 4)
+        page.insert_image(page.rect, stream=raster.getvalue())
+        document.save(path)
+
+    source, continuation = parse_paper_pdf(path).sections
+    assert source.ocr and continuation.ocr
+    assert continuation.section_index == 1 + int(gap)
+    rows = [p for p in continuation.paragraphs if p.kind == "table"]
+    if linked:
+        assert [row.text for row in rows] == [
+            "Table 2: Claim labels\nFold: East | REFUTES: 142 | Total: 609",
+            "Table 2: Claim labels\nFold: West | REFUTES: 213 | Total: 814",
+        ]
+        region = rows[0].table_row_region
+        assert (
+            region is not None
+            and region.top <= 44 / height < region.bottom < 70 / height
+        )
+    else:
+        assert not rows
+        assert any("142" in p.text for p in continuation.paragraphs)
+
+
 @pytest.mark.skipif(which("tesseract") is None, reason="requires local Tesseract")
 @pytest.mark.parametrize("tilt", [-4.5, 4.5])
 def test_ocr_reads_a_faint_skewed_scan_and_locates_the_line_on_the_source(

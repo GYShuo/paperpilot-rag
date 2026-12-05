@@ -4,6 +4,7 @@ import csv
 import os
 import subprocess
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from io import BytesIO
 from itertools import pairwise
@@ -17,10 +18,14 @@ from PIL import Image
 from paper_rag.data.normalizer import clean_text
 from paper_rag.data.ocr_preprocessing import prepare_raster
 from paper_rag.data.pdf_tables import (
+    TableColumns,
+    find_previous_table,
     find_table_caption,
     format_table_row,
     is_table_number,
     numbered_table_caption_key,
+    same_table_columns,
+    same_table_headers,
     valid_table_headers,
 )
 from paper_rag.schemas import PaperParagraph
@@ -552,9 +557,7 @@ def _layout_headers(
     return (headers, used) if valid_table_headers(headers) else None
 
 
-def _grid_from_text(
-    above: list[list[_Word]], body: list[_NumericRow], width: int, height: int
-) -> _Grid | None:
+def _body_grid(body: list[_NumericRow], width: int, height: int) -> _Grid | None:
     if sum(row.trusted for row in body) < 2:
         return None
     digits = list(zip(*(row.cells for row in body), strict=True))
@@ -576,49 +579,71 @@ def _grid_from_text(
         *((a + b) // 2 for (_, a), (b, _) in pairwise(spans)),
         min(width, spans[-1][1] + padding),
     )
-    axes = [median(word.center[0] for word in cell) for cell in digits]
-    heading = _layout_headers(above[-3:], columns, axes, body[0])
-    if not heading:
-        return None
-    headers, header_words = heading
     row_boxes = [row.vertical_bounds for row in body]
     if any(a >= b for (_, a), (b, _) in pairwise(row_boxes)):
-        return None
-    header_bottom = max(word.box[3] for word in header_words)
-    if header_bottom >= row_boxes[0][0]:
         return None
     return _Grid(
         columns,
         (
-            min(word.box[1] for word in header_words),
-            (header_bottom + row_boxes[0][0]) // 2,
+            row_boxes[0][0],
             *((a + b) // 2 for (_, a), (b, _) in pairwise(row_boxes)),
             min(height, row_boxes[-1][1] + max(1, padding // 3)),
         ),
-        tuple(headers),
     )
 
 
-def _aligned_text_grids(words: list[_Word], width: int, height: int) -> list[_Grid]:
+def _grid_from_text(
+    above: list[list[_Word]], body: list[_NumericRow], width: int, height: int
+) -> _Grid | None:
+    grid = _body_grid(body, width, height)
+    if grid is None:
+        return None
+    axes = [
+        median(word.center[0] for word in cell)
+        for cell in zip(*(row.cells for row in body), strict=True)
+    ]
+    heading = _layout_headers(above, grid.columns, axes, body[0])
+    if not heading:
+        return None
+    headers, header_words = heading
+    header_bottom = max(word.box[3] for word in header_words)
+    if header_bottom >= grid.rows[0]:
+        return None
+    return replace(
+        grid,
+        rows=(
+            min(word.box[1] for word in header_words),
+            (header_bottom + grid.rows[0]) // 2,
+            *grid.rows[1:],
+        ),
+        headers=tuple(headers),
+    )
+
+
+def _numeric_runs(
+    words: list[_Word],
+) -> Iterator[tuple[list[list[_Word]], list[_NumericRow]]]:
     rows = _text_rows(words)
-    grids = []
     run: list[_NumericRow] = []
     start = 0
     for i, row in enumerate([*rows, []]):
         numeric = _numeric_row(row)
         if run and (numeric is None or not _same_layout(run[0], run[-1], numeric)):
-            if len(run) >= 2 and (
-                grid := _grid_from_text(
-                    rows[max(0, start - 3) : start], run, width, height
-                )
-            ):
-                grids.append(grid)
+            if len(run) >= 2:
+                yield rows[max(0, start - 3) : start], run
             run = []
         if numeric is not None:
             if not run:
                 start = i
             run.append(numeric)
-    return grids
+
+
+def _aligned_text_grids(words: list[_Word], width: int, height: int) -> list[_Grid]:
+    return [
+        grid
+        for above, body in _numeric_runs(words)
+        if (grid := _grid_from_text(above, body, width, height)) is not None
+    ]
 
 
 def _column_gutters(words: list[_Word]) -> list[int]:
@@ -765,7 +790,9 @@ def _has_neighboring_row_label(words: list[_Word], boundary: int) -> bool:
     return False
 
 
-def _table_rows(grid: _Grid, words: list[_Word]) -> list[tuple[int, int, str]]:
+def _table_rows(
+    grid: _Grid, words: list[_Word], *, first_body: int = 1
+) -> list[tuple[int, int, str]]:
     inside = [word for word in words if grid.contains(word)]
     headers = list(grid.headers) or _cell_values(
         grid, inside, grid.rows[0], grid.rows[1]
@@ -774,19 +801,153 @@ def _table_rows(grid: _Grid, words: list[_Word]) -> list[tuple[int, int, str]]:
         return []
     evidence = []
     mixed_rows = 0
-    for top, bottom in pairwise(grid.rows[1:]):
+    for top, bottom in pairwise(grid.rows[first_body:]):
         if grid.headers and _has_neighboring_row_label(
             [word for word in inside if top <= word.center[1] < bottom], grid.columns[1]
         ):
             mixed_rows += 1
         cells = _cell_values(grid, inside, top, bottom)
-        if cells and all(cells) and (text := format_table_row(headers, cells)):
+        if (
+            cells
+            and all(cells)
+            and (
+                text := format_table_row(
+                    headers, cells, numeric_columns=first_body == 0
+                )
+            )
+        ):
             evidence.append((top, bottom, text))
     return evidence if mixed_rows < 2 else []
 
 
-def recognize_raster_page(page: pymupdf.Page) -> list[PaperParagraph]:
-    """Recognize the displayed page, so row coordinates also work after rotation."""
+def _non_table_lines(
+    words: list[_Word], grids: list[_Grid], scale: float
+) -> list[tuple]:
+    lines = defaultdict(list)
+    for word in words:
+        if not any(grid.contains(word) for grid in grids):
+            lines[word.line].append(word)
+    blocks = []
+    for line in (part for group in lines.values() for part in _caption_lines(group)):
+        if all(word.confidence >= _MIN_CONFIDENCE for word in line):
+            blocks.append(
+                (
+                    min(word.box[0] for word in line) / scale,
+                    min(word.box[1] for word in line) / scale,
+                    max(word.box[2] for word in line) / scale,
+                    max(word.box[3] for word in line) / scale,
+                    _words_text(line),
+                    len(blocks),
+                    0,
+                )
+            )
+    return blocks
+
+
+@dataclass(frozen=True)
+class _OCRTable:
+    grid: _Grid
+    rows: list[tuple[int, int, str]]
+    caption: str = ""
+
+
+def _label_tables(
+    words: list[_Word],
+    tables: list[_OCRTable],
+    previous_tables: list[TableColumns],
+    width: int,
+    height: int,
+    scale: float,
+) -> tuple[list[_OCRTable], list[TableColumns]]:
+    def box(grid: _Grid) -> tuple[float, float, float, float]:
+        x0, y0, x1, y1 = grid.box
+        return x0 / scale, y0 / scale, x1 / scale, y1 / scale
+
+    grids = [table.grid for table in tables]
+    blocks = _non_table_lines(words, grids, scale)
+    known_boxes = [box(grid) for grid in grids]
+    # A ruled grid can mistake its first data row for the header. With an
+    # explicit continuation marker, reconsider that grid from the first row.
+    candidates = []
+    for table in tables:
+        grid = table.grid
+        if all(map(is_table_number, grid.headers[1:])):
+            label = find_table_caption(blocks, box(grid), known_boxes, assign_once=True)
+            if label and label.continued:
+                continue
+        candidates.append(table)
+    if previous_tables:
+        remaining = [
+            word for word in words if not any(t.grid.contains(word) for t in candidates)
+        ]
+        candidates.extend(
+            _OCRTable(body, [])
+            for _, run in _numeric_runs(remaining)
+            if (body := _body_grid(run, width, height)) is not None
+        )
+
+    boxes = [box(table.grid) for table in candidates]
+    top_edge = height * 0.25
+    one_near_top = sum(table.grid.rows[0] <= top_edge for table in candidates) == 1
+    labeled = []
+    current_tables = []
+    for table, bounds in zip(candidates, boxes, strict=True):
+        grid = table.grid
+        label = find_table_caption(blocks, bounds, boxes, assign_once=True)
+        if label is None:
+            if table.rows:
+                labeled.append(table)
+            continue
+        previous = find_previous_table(
+            label, previous_tables, one_near_top and grid.rows[0] <= top_edge
+        )
+        geometry = grid
+        if table.rows:
+            body_words = [
+                word
+                for word in words
+                if grid.contains(word) and word.center[1] >= grid.rows[1]
+            ]
+            body = max(
+                (run for _, run in _numeric_runs(body_words)), key=len, default=[]
+            )
+            geometry = _body_grid(body, width, height) if body else None
+        edges = (
+            tuple(pairwise(x / width for x in geometry.columns))
+            if geometry and len(geometry.columns) == len(grid.columns)
+            else ()
+        )
+        if previous and (
+            not edges
+            or not same_table_columns(edges, previous, variable_outer_edges=True)
+        ):
+            previous = None
+        if not table.rows:
+            if previous is None:
+                continue
+            grid = replace(grid, headers=previous.headers)
+            rows = _table_rows(grid, words, first_body=0)
+            if len(rows) < 2:
+                continue
+            table = _OCRTable(grid, rows)
+        caption = label.text
+        key = label.key if not label.continued else None
+        if previous and same_table_headers(grid.headers, previous):
+            caption, key = previous.caption, previous.key
+        labeled.append(replace(table, caption=caption))
+        if key and edges:
+            current_tables.append(
+                TableColumns(
+                    key, caption, grid.headers, edges, grid.rows[-1] >= height * 0.75
+                )
+            )
+    return labeled, current_tables
+
+
+def recognize_raster_page(
+    page: pymupdf.Page, table_context: list[TableColumns] | None = None
+) -> list[PaperParagraph]:
+    """Recognize a displayed page and advance the optional adjacent-page table state."""
     scale = min(4, _MAX_RENDER_EDGE / max(page.rect.width, page.rect.height))
     image = page.get_pixmap(
         matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY, annots=False
@@ -867,50 +1028,39 @@ def recognize_raster_page(page: pymupdf.Page) -> list[PaperParagraph]:
             grids = [other for other in grids if not grid.overlaps(other)]
         if not any(grid.overlaps(other) for other in grids):
             grids.append(grid)
-    tables = [(grid, rows) for grid in grids if (rows := _table_rows(grid, words))]
-    lines = defaultdict(list)
-    for word in words:
-        if not any(grid.contains(word) for grid, _ in tables):
-            lines[word.line].append(word)
-
-    paragraphs = []
-    blocks = []
-    for line in (
-        part
-        for words_on_line in lines.values()
-        for part in _caption_lines(words_on_line)
-    ):
-        if all(word.confidence >= _MIN_CONFIDENCE for word in line):
-            text = _words_text(line)
-            paragraphs.append(
-                PaperParagraph(paragraph_index=len(paragraphs), text=text)
-            )
-            blocks.append(
-                (
-                    min(word.box[0] for word in line) / scale,
-                    min(word.box[1] for word in line) / scale,
-                    max(word.box[2] for word in line) / scale,
-                    max(word.box[3] for word in line) / scale,
-                    text,
-                    len(blocks),
-                    0,
+    tables = []
+    for grid in grids:
+        rows = _table_rows(grid, words)
+        if rows:
+            headers = grid.headers or tuple(
+                _cell_values(
+                    grid,
+                    [word for word in words if grid.contains(word)],
+                    *grid.rows[:2],
                 )
             )
-    boxes = [
-        (left / scale, top / scale, right / scale, bottom / scale)
-        for left, top, right, bottom in (grid.box for grid, _ in tables)
+            tables.append(_OCRTable(replace(grid, headers=headers), rows))
+    tables, current_tables = _label_tables(
+        words, tables, table_context or [], width, height, scale
+    )
+    paragraphs = [
+        PaperParagraph(paragraph_index=i, text=block[4])
+        for i, block in enumerate(
+            _non_table_lines(words, [table.grid for table in tables], scale)
+        )
     ]
-    for (grid, rows), box in zip(tables, boxes, strict=True):
-        caption = find_table_caption(blocks, box, boxes, assign_once=True)
-        for top, bottom, text in rows:
+    for table in tables:
+        for top, bottom, text in table.rows:
             paragraphs.append(
                 PaperParagraph(
                     paragraph_index=len(paragraphs),
-                    text=f"{caption.text}\n{text}" if caption else text,
+                    text=f"{table.caption}\n{text}" if table.caption else text,
                     kind="table",
                     table_row_region=raster.row_region(
-                        grid.columns[0], top, grid.columns[-1], bottom
+                        table.grid.columns[0], top, table.grid.columns[-1], bottom
                     ),
                 )
             )
+    if table_context is not None:
+        table_context[:] = current_tables
     return paragraphs

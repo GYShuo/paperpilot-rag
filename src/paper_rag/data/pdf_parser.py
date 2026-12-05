@@ -152,6 +152,7 @@ def parse_paper_pdf(
         title = clean_text(metadata.get("title")) or title_fallback or path.stem
         sections: list[PaperSection] = []
         previous_tables: list[TableColumns] = []
+        ocr_tables: list[TableColumns] = []
         missing_ocr = None
         saw_raster = False
 
@@ -162,12 +163,14 @@ def parse_paper_pdf(
             if not paragraphs and page.get_image_info():
                 saw_raster = True
                 try:
-                    paragraphs = recognize_raster_page(page)
+                    paragraphs = recognize_raster_page(page, ocr_tables)
                     ocr = True
                 except OCRUnavailable as exc:
                     missing_ocr = exc
                 except OCRError as exc:
                     raise PaperPDFError(f"第 {page_index + 1} 页：{exc}") from exc
+            if not ocr:
+                ocr_tables.clear()
             if paragraphs:
                 sections.append(
                     PaperSection(
