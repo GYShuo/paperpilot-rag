@@ -11,28 +11,15 @@ uv sync --locked
 cp -n .env.example .env
 ```
 
-在 `.env` 中设置 `LLM_API_KEY`。`LLM_BASE_URL` 和 `LLM_MODEL` 应对应你的生成服务。默认使用 Groq 上的 GPT-OSS，也可以按下节切换。评测用的 `EVAL_` 配置仅在运行相关批评测时需要。
+在 `.env` 中配置常用的生成服务。Apple 芯片 Mac 可以按下节使用本机 Qwen。使用云端示例配置时，在 `.env` 中填写该服务的 `LLM_API_KEY`。评测用的 `EVAL_` 配置仅在运行相关批评测时需要。
 
 ```sh
 uv run --locked paper-rag
 ```
 
-打开 [论文工作台](http://127.0.0.1:8000)。若默认端口已被占用，可运行 `uv run --locked paper-rag --port 8001`。首次导入可能需要下载嵌入模型，首次提问可能需要下载生成模型的分词器数据。论文和索引会保存在工作目录的 `storage/metadata/` 和 `data/indexes/library/`。
+首次导入可能需要下载嵌入模型，首次提问可能需要下载生成模型的分词器数据。论文和索引会保存在工作目录的 `storage/metadata/` 和 `data/indexes/library/`。端口可通过 `--port` 调整。[论文工作台](http://127.0.0.1:8000/workspace)
 
-## 试用其他模型
-
-现有 Groq 配置可以直接试用 `openai/gpt-oss-20b`。下面的命令只为这个进程覆盖模型并复用已有论文和索引，仍受服务额度限制。[Groq 免费层限制](https://console.groq.com/docs/rate-limits)
-
-```sh
-LLM_MODEL=openai/gpt-oss-20b uv run --locked paper-rag --port 8001
-```
-
-也可以试用 Groq 的 `qwen/qwen3.8-27b`。将 `LLM_REASONING_EFFORT` 设为空，服务会沿用该模型的默认推理设置。[Qwen 3.8 27B 模型文档](https://console.groq.com/docs/model/qwen/qwen3.8-27b)
-
-```sh
-LLM_MODEL=qwen/qwen3.8-27b LLM_REASONING_EFFORT= LLM_TEMPERATURE=0 \
-  uv run --locked paper-rag --port 8001
-```
+## 本机 Qwen
 
 Apple 芯片 Mac 可以用 MLX LM 在本机运行 Qwen3 4B Instruct。在一个终端启动模型服务，首次需要下载约 2.3 GB 的模型权重。[MLX LM 服务文档](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/SERVER.md) · [Qwen3 4B Instruct 模型](https://huggingface.co/mlx-community/Qwen3-4B-Instruct-2507-4bit)
 
@@ -41,15 +28,50 @@ uvx --from mlx-lm mlx_lm.server --host 127.0.0.1 --port 8012 \
   --model mlx-community/Qwen3-4B-Instruct-2507-4bit
 ```
 
-在另一个终端从项目目录启动 PaperPilot。`local` 是客户端占位值。问题和检索到的论文片段通过回环地址发给本机模型。[本机模型工作台](http://127.0.0.1:8002/workspace)
+将以下值写入 `.env`，再从项目目录按快速启动运行 PaperPilot。`local` 是客户端占位值，问题和检索到的论文片段通过回环地址发送给本机模型。
 
-```sh
-LLM_API_MODE=mlx LLM_API_KEY=local LLM_BASE_URL=http://127.0.0.1:8012/v1 \
-  LLM_MODEL=mlx-community/Qwen3-4B-Instruct-2507-4bit LLM_TEMPERATURE=0 \
-  uv run --locked paper-rag --port 8002
+```dotenv
+LLM_API_MODE=mlx
+LLM_API_KEY=local
+LLM_BASE_URL=http://127.0.0.1:8012/v1
+LLM_MODEL=mlx-community/Qwen3-4B-Instruct-2507-4bit
+LLM_TEMPERATURE=0
+LLM_MAX_COMPLETION_TOKENS=1536
+LLM_REASONING_EFFORT=
+LLM_TIMEOUT=60
+LLM_MAX_RETRIES=0
 ```
 
 MLX 模式由提示词要求模型输出 JSON，PaperPilot 会校验 JSON 和引用摘录。非 GPT-OSS 模型使用本地分词估算上下文预算。跨篇答案漏引论文时，MLX 模式会尝试用每篇排序靠前的片段重新生成一次，完整覆盖所选论文的答案才会显示。
+
+## Groq 20B 备用
+
+将备用配置写入 Git 忽略的 `.env.groq`，并填入 Groq 密钥。备用工作台复用本机论文库。使用备用工作台提问时，问题和检索到的原文片段会发送给 Groq。[Groq 免费层限制](https://console.groq.com/docs/rate-limits)
+
+```dotenv
+LLM_API_MODE=openai
+LLM_API_KEY=
+LLM_BASE_URL=https://api.groq.com/openai/v1
+LLM_MODEL=openai/gpt-oss-20b
+LLM_TEMPERATURE=0.6
+LLM_MAX_COMPLETION_TOKENS=1536
+LLM_REASONING_EFFORT=low
+LLM_TIMEOUT=30
+LLM_MAX_RETRIES=0
+```
+
+需要使用云端时，启动并打开独立的备用入口。[Groq 备用工作台](http://127.0.0.1:8001/workspace)
+
+```sh
+uv run --locked --env-file .env.groq paper-rag --port 8001
+```
+
+也可以在备用入口试用 Groq 的 Qwen 3.8 27B。将 `LLM_REASONING_EFFORT` 设为空后，服务会沿用该模型的默认推理设置。[Qwen 3.8 27B 模型文档](https://console.groq.com/docs/model/qwen/qwen3.8-27b)
+
+```sh
+LLM_MODEL=qwen/qwen3.8-27b LLM_REASONING_EFFORT= LLM_TEMPERATURE=0 \
+  uv run --locked --env-file .env.groq paper-rag --port 8001
+```
 
 工作台标题会显示配置的模型和连接方式。成功的回答也会标明该次请求使用的模型，方便在不同工作台之间比较。
 
