@@ -17,6 +17,13 @@ from paper_rag.schemas import EmbeddingWindow, SentenceTokenChunk
 RetrievalMode = Literal["dense", "bm25", "hybrid"]
 
 
+def _is_subtable(chunk: SentenceTokenChunk) -> bool:
+    return chunk.kind == "table" and any(
+        line.startswith("Subtable ") and line.removeprefix("Subtable ").isdigit()
+        for line in chunk.text.splitlines()[:-1]
+    )
+
+
 class PaperRetriever:
     """Retrieve V2 parent chunks within a known paper."""
 
@@ -97,6 +104,16 @@ class PaperRetriever:
 
         self._bm25 = BM25Retriever()
         self._bm25.build_index(chunks)
+        self._subtable_ids = frozenset(
+            chunk.chunk_id for chunk in chunks if _is_subtable(chunk)
+        )
+        self._bm25_without_subtables = self._bm25
+        if 0 < len(self._subtable_ids) < len(chunks):
+            regular = [
+                chunk for chunk in chunks if chunk.chunk_id not in self._subtable_ids
+            ]
+            self._bm25_without_subtables = BM25Retriever()
+            self._bm25_without_subtables.build_index(regular)
 
         self._hybrid = HybridRetriever()
 
@@ -135,6 +152,7 @@ class PaperRetriever:
         self,
         paper_id: str,
         question: str,
+        excluded: frozenset[str],
     ) -> list[WindowedRetrievalResult]:
         """Rank every parent chunk by its highest-scoring window."""
 
@@ -168,7 +186,7 @@ class PaperRetriever:
             window = self._windows[row]
             parent_id = window.parent_chunk_id
 
-            if parent_id in seen_parent_ids:
+            if parent_id in seen_parent_ids or parent_id in excluded:
                 continue
 
             seen_parent_ids.add(parent_id)
@@ -182,8 +200,13 @@ class PaperRetriever:
                 )
             )
 
-        if len(results) != len(self._chunks_by_paper[paper_id]):
-            raise ValueError("Dense ranking does not cover every parent chunk.")
+        expected = sum(
+            chunk.chunk_id not in excluded for chunk in self._chunks_by_paper[paper_id]
+        )
+        if len(results) != expected:
+            raise ValueError(
+                "Dense ranking does not cover every eligible parent chunk."
+            )
 
         return results
 
@@ -192,6 +215,8 @@ class PaperRetriever:
         paper_id: str,
         question: str,
         mode: RetrievalMode = "hybrid",
+        *,
+        include_subtables: bool = True,
     ) -> tuple[RankedChunkLike, ...]:
         """Return complete within-paper rankings for the selected method."""
 
@@ -206,20 +231,29 @@ class PaperRetriever:
         if paper_id not in self._chunks_by_paper:
             raise ValueError(f"Paper not found in index: {paper_id}")
 
+        excluded: frozenset[str] = frozenset()
+        bm25 = self._bm25
+        if not include_subtables and any(
+            chunk.chunk_id not in self._subtable_ids
+            for chunk in self._chunks_by_paper[paper_id]
+        ):
+            excluded = self._subtable_ids
+            bm25 = self._bm25_without_subtables
+
         if mode == "bm25":
             return tuple(
-                self._bm25.search(
+                bm25.search(
                     query=question,
                     paper_id=paper_id,
                 )
             )
 
-        dense_results = self._rank_dense(paper_id, question)
+        dense_results = self._rank_dense(paper_id, question, excluded)
 
         if mode == "dense":
             return tuple(dense_results)
 
-        bm25_results = self._bm25.search(
+        bm25_results = bm25.search(
             query=question,
             paper_id=paper_id,
         )

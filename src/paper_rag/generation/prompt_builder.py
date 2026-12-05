@@ -92,6 +92,7 @@ PER_PAPER_CLAIMS = (
 _TABLE_NUMBER = re.compile(
     r"(?:\btable\s+|表(?:格)?\s*)(\d+[A-Za-z]?)(?![A-Za-z0-9])", re.IGNORECASE
 )
+_SUBTABLE = re.compile(r"\bsub[ -]?table\b|子表", re.IGNORECASE)
 _TABLE_LOOKUP = (
     "\nFor a requested table value, match both the row label and column heading. "
     "When a Table row block supplies the requested cell, cite that block."
@@ -103,6 +104,10 @@ def _matches_table(result: RankedChunkLike, number: str) -> bool:
         return False
     caption = _TABLE_NUMBER.match(result.chunk.text)
     return caption is not None and caption[1].casefold() == number
+
+
+def requests_table_evidence(question: str) -> bool:
+    return bool(_TABLE_NUMBER.search(question) or _SUBTABLE.search(question))
 
 
 @dataclass(frozen=True)

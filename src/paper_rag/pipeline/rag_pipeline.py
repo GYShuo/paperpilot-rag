@@ -16,7 +16,11 @@ from paper_rag.generation.llm_client import (
     LLMClient,
     LLMGenerationError,
 )
-from paper_rag.generation.prompt_builder import PreparedPrompt, prepare_prompt
+from paper_rag.generation.prompt_builder import (
+    PreparedPrompt,
+    prepare_prompt,
+    requests_table_evidence,
+)
 from paper_rag.generation.query_translation import contains_han, english_retrieval_query
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.retrieval.paper_retriever import PaperRetriever, RetrievalMode
@@ -154,6 +158,7 @@ class RAGPipeline:
             paper_id=paper_id,
             question=query,
             mode=mode,
+            include_subtables=requests_table_evidence(question),
         )
 
         retrieval_seconds = perf_counter() - retrieval_start

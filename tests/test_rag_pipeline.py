@@ -137,6 +137,30 @@ def count_words(text: str) -> int:
     return len(text.split())
 
 
+@pytest.mark.parametrize("mode", ["dense", "bm25", "hybrid"])
+def test_general_question_ranking_ignores_subtables_but_table_queries_find_them(
+    index_data, query_encoder, llm_client, mode
+):
+    chunks, windows, embeddings = index_data
+    panel = make_chunk(
+        "panel", "p1", "Table 1: Methods.\nSubtable 2\nMethod: Adam | %: 24.2%"
+    ).model_copy(update={"kind": "table"})
+    added = PaperRetriever(
+        chunks=[*chunks, panel],
+        windows=[*windows, make_window(panel, 0, 0, len(panel.text))],
+        embeddings=np.vstack([embeddings, [1.0, 0.0]]),
+        encode_query=query_encoder,
+    )
+    previous = PaperRetriever(chunks, windows, embeddings, query_encoder)
+    pipeline = RAGPipeline(added, llm_client, count_words)
+
+    general = pipeline.answer("p1", "Adam", mode=mode)
+    assert general.ranked_results == previous.retrieve("p1", "Adam", mode=mode)
+
+    specific = pipeline.answer("p1", "Adam in Table 1", mode=mode)
+    assert any(hit.chunk.chunk_id == "panel" for hit in specific.ranked_results)
+
+
 def test_dense_ranks_best_window_and_filters_paper(
     retriever,
     query_encoder,

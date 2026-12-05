@@ -14,7 +14,11 @@ from paper_rag.generation.answer_parser import (
 )
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import LLMClient
-from paper_rag.generation.prompt_builder import PreparedPrompt, prepare_prompt
+from paper_rag.generation.prompt_builder import (
+    PreparedPrompt,
+    prepare_prompt,
+    requests_table_evidence,
+)
 from paper_rag.generation.query_translation import english_retrieval_query
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.retrieval.paper_retriever import PaperRetriever
@@ -56,8 +60,10 @@ def compare_papers(
         embeddings=retriever.embeddings,
         encode_query=cache(retriever.embedder.encode_query),
     )
+    include_subtables = requests_table_evidence(question)
     paper_rankings = [
-        paper_retriever.retrieve(paper_id, query) for paper_id in paper_titles
+        paper_retriever.retrieve(paper_id, query, include_subtables=include_subtables)
+        for paper_id in paper_titles
     ]
     # Give every paper's best Hybrid matches a turn before taking deeper results.
     ranked = merge(*paper_rankings, key=lambda hit: hit.rank)
