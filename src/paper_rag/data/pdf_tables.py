@@ -220,13 +220,17 @@ def _header_labels(row: list[CellLines]) -> list[str]:
     return [cell[0][1] if cell else "" for cell in row]
 
 
+def is_table_number(value: str) -> bool:
+    return _NUMBER.fullmatch(value) is not None
+
+
 def format_table_row(
     headers: tuple[str, ...] | list[str],
     cells: list[str],
     *,
     numeric_columns: bool = False,
 ) -> str | None:
-    numbers = map(_NUMBER.fullmatch, cells[1:])
+    numbers = map(is_table_number, cells[1:])
     if not cells[0] or not (all(numbers) if numeric_columns else any(numbers)):
         return None
     if any(" | " in cell for cell in cells):

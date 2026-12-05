@@ -4,6 +4,7 @@ from shutil import which
 import pymupdf
 import pytest
 
+from paper_rag.data import local_ocr
 from paper_rag.data.pdf_parser import PaperPDFError, parse_paper_pdf
 from paper_rag.data.sentence_token_chunker import chunk_paper_by_sentence
 
@@ -450,18 +451,19 @@ def test_rejects_pdf_without_extractable_text(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(which("tesseract") is None, reason="requires local Tesseract")
-@pytest.mark.parametrize("vertical_rules", [True, False])
-def test_reads_numbers_inside_ruled_cells_with_real_ocr(
-    tmp_path: Path, monkeypatch, vertical_rules: bool
+@pytest.mark.parametrize("rules", ["grid", "horizontal", "none"])
+def test_reads_numbers_inside_table_cells_with_real_ocr(
+    tmp_path: Path, monkeypatch, rules: str
 ) -> None:
     monkeypatch.setenv("PAPERPILOT_OCR_LANGUAGES", "eng")
     path = tmp_path / "claim-labels-scan.pdf"
     with pymupdf.open() as vector:
         page = vector.new_page(width=460, height=300)
         page.insert_text((40, 38), "Table 2: Claim labels", fontsize=16)
-        for y in (68, 112, 156, 200):
-            page.draw_line((40, y), (420, y))
-        if vertical_rules:
+        if rules != "none":
+            for y in (68, 112, 156, 200):
+                page.draw_line((40, y), (420, y))
+        if rules == "grid":
             for x in (40, 170, 300, 420):
                 page.draw_line((x, 68), (x, 200))
         for y, row in zip(
@@ -487,6 +489,135 @@ def test_reads_numbers_inside_ruled_cells_with_real_ocr(
         "Table 2: Claim labels\nFold: Dev | REFUTES: 124 | Total: 300",
         "Table 2: Claim labels\nFold: Test | REFUTES: 65 | Total: 198",
     ]
+
+
+@pytest.mark.skipif(which("tesseract") is None, reason="requires local Tesseract")
+@pytest.mark.parametrize("parents_present", [True, False])
+def test_ocr_grouped_table_uses_only_columns_with_unambiguous_parent_names(
+    tmp_path: Path, monkeypatch, parents_present: bool
+) -> None:
+    monkeypatch.setenv("PAPERPILOT_OCR_LANGUAGES", "eng")
+    path = tmp_path / "metrics-scan.pdf"
+    body = (
+        ("Brief", "4.60", "5.91", "17.81", "22.48"),
+        ("Abstract", "6.69", "7.97", "18.60", "22.30"),
+        ("Full text", "26.07", "30.96", "29.05", "32.80"),
+    )
+    with pymupdf.open() as vector:
+        page = vector.new_page(width=600, height=300)
+        page.insert_text((40, 36), "Table 2: Answer F1", fontsize=16)
+        if parents_present:
+            for center, name in [(270, "Extractive"), (462, "Overall")]:
+                width = pymupdf.get_text_length(name, fontsize=16)
+                page.insert_text((center - width / 2, 78), name, fontsize=16)
+        page.insert_text((40, 93), "Input", fontsize=16)
+        for center, name in zip(
+            (228, 312, 420, 504), ("Dev", "Test", "Dev", "Test"), strict=True
+        ):
+            width = pymupdf.get_text_length(name, fontsize=16)
+            page.insert_text((center - width / 2, 104), name, fontsize=16)
+        for y, (label, *values) in zip((142, 178, 214), body, strict=True):
+            page.insert_text((40, y), label, fontsize=16)
+            for center, value in zip((228, 312, 420, 504), values, strict=True):
+                width = pymupdf.get_text_length(value, fontsize=16)
+                page.insert_text((center - width / 2, y), value, fontsize=16)
+        pixels = page.get_pixmap(matrix=pymupdf.Matrix(2, 2)).tobytes("png")
+    with pymupdf.open() as scan:
+        page = scan.new_page(width=600, height=300)
+        page.insert_image(page.rect, stream=pixels)
+        scan.save(path)
+
+    (section,) = parse_paper_pdf(path).sections
+    rows = [p for p in section.paragraphs if p.kind == "table"]
+    assert section.ocr
+    if parents_present:
+        assert [row.text for row in rows] == [
+            f"Table 2: Answer F1\nInput: {label} | Extractive / Dev: {ed} | "
+            f"Extractive / Test: {et} | Overall / Dev: {od} | Overall / Test: {ot}"
+            for label, ed, et, od, ot in body
+        ]
+        region = rows[-1].table_row_region
+        assert region is not None
+        assert 178 < region.top * 300 < 214 < region.bottom * 300 < 235
+    else:
+        assert not rows
+        assert any("32.80" in paragraph.text for paragraph in section.paragraphs)
+
+
+@pytest.mark.parametrize("parent_confidence", [95, 40])
+@pytest.mark.parametrize("rules", [False, True])
+def test_ocr_does_not_drop_an_uncertain_parent_from_an_aligned_header(
+    monkeypatch, parent_confidence: int, rules: bool
+) -> None:
+    axes = (120, 190, 270, 340)
+    lines = [
+        (30, [(155, "Extractive", parent_confidence), (305, "Overall", 95)]),
+        (
+            47,
+            list(
+                zip(
+                    (45, *axes),
+                    ("Input", "Dev", "Test", "Precision", "Recall"),
+                    [95] * 5,
+                    strict=True,
+                )
+            ),
+        ),
+        (
+            70,
+            list(
+                zip(
+                    (45, *axes),
+                    ("Brief", "4.60", "5.91", "17.81", "22.48"),
+                    [95] * 5,
+                    strict=True,
+                )
+            ),
+        ),
+        (
+            93,
+            list(
+                zip(
+                    (45, *axes),
+                    ("Abstract", "6.69", "7.97", "18.60", "22.30"),
+                    [95] * 5,
+                    strict=True,
+                )
+            ),
+        ),
+    ]
+    words = [
+        local_ocr._Word(
+            text, (x - 14, y - 5, x + 14, y + 5), (str(y), "1", "1"), confidence
+        )
+        for y, line in lines
+        for x, text, confidence in line
+    ]
+    monkeypatch.setattr(local_ocr, "_recognize", lambda *args, **kwargs: words)
+    with pymupdf.open() as document:
+        page = document.new_page(width=110, height=55)
+        if rules:
+            for y in (5, 9.5, 15, 20.25, 26):
+                page.draw_line((5, y), (93, y))
+            for x in (5, 20, 38, 57, 76, 93):
+                page.draw_line((x, 5), (x, 26))
+        paragraphs = local_ocr.recognize_raster_page(page)
+
+    rows = [p.text for p in paragraphs if p.kind == "table"]
+    if parent_confidence == 95:
+        assert rows == [
+            (
+                "Input: Brief | Extractive / Dev: 4.60 | Extractive / Test: 5.91 | "
+                "Overall / Precision: 17.81 | Overall / Recall: 22.48"
+            ),
+            (
+                "Input: Abstract | Extractive / Dev: 6.69 | Extractive / Test: 7.97 | "
+                "Overall / Precision: 18.60 | Overall / Recall: 22.30"
+            ),
+        ]
+    else:
+        assert not rows
+        assert any("22.48" in p.text for p in paragraphs)
 
 
 @pytest.mark.parametrize("contents", [b"", b"not a PDF"])

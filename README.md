@@ -103,7 +103,7 @@ LLM_MODEL=qwen/qwen3.8-27b LLM_REASONING_EFFORT= LLM_TEMPERATURE=0 \
 
 macOS 可用 `brew install tesseract`，Debian 或 Ubuntu 可用 `sudo apt install tesseract-ocr`。OCR 在本机进行，回答问题时检索到的转录片段会发给当前配置的模型。
 
-OCR 引用会注明「OCR 转录」。有清晰分隔线和单行表头的数值表格可以定位到原图的数据行。只有横线的表格还需要多行数值与列名对齐。模糊或低置信度的文字可能被跳过，核对数值时可以打开引用中的原图。
+OCR 引用会注明「OCR 转录」。清晰数值表格的列名和多行数据可通过分隔线或文字对齐确定。双层表头的分组清晰时，引用会保留完整列名，例如 `Overall / Test`，并定位到原图的数据行。列归属不明确时，仍可检索可信的 OCR 原文。模糊或低置信度的文字可能被跳过。
 
 ## 开发验证
 

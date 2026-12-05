@@ -131,13 +131,13 @@ class PreparedPrompt:
         return self.estimated_prompt_tokens + self.max_completion_tokens
 
 
-def build_user_prompt(question: str, context: str) -> str:
+def build_user_prompt(question: str, context: str, *, output_note: str = "") -> str:
     """Construct the question-specific user message."""
 
     return (
         f"Question:\n{question}\n\n"
         f"Retrieved evidence:\n{context}\n\n"
-        "Return the answer as a JSON object."
+        f"Return the answer as a JSON object.{output_note}"
     )
 
 
@@ -163,8 +163,8 @@ def prepare_prompt(
         raise ValueError("Message overhead must be a nonnegative integer.")
 
     chinese = contains_han(question)
+    language = "Simplified Chinese" if chinese else "English"
     if cited_claims:
-        language = "Simplified Chinese" if chinese else "English"
         claim_format = (
             NUMERIC_CLAIM_FORMAT if prioritize_numeric_evidence else CLAIM_FORMAT
         )
@@ -193,7 +193,24 @@ def prepare_prompt(
 
     fixed_tokens = count_tokens(system_prompt) + message_overhead_tokens
 
-    empty_prompt_tokens = fixed_tokens + count_tokens(build_user_prompt(question, ""))
+    output_note = ""
+    if (
+        cited_claims
+        and paper_titles is None
+        and requests_table_evidence(question)
+        and any(
+            result.chunk.kind == "table" and result.chunk.ocr
+            for result in ranked_results
+        )
+    ):
+        output_note = (
+            f" Use the column name and value in a complete {language} sentence in the claim. "
+            "The JSON citations are required even if the question requests only one value. "
+            "Include an evidence ID and a verbatim quote in each citation."
+        )
+    empty_prompt_tokens = fixed_tokens + count_tokens(
+        build_user_prompt(question, "", output_note=output_note)
+    )
 
     reserve = max(
         budget.prompt_reserve_tokens,
@@ -223,6 +240,7 @@ def prepare_prompt(
         user_prompt = build_user_prompt(
             question,
             packed.text,
+            output_note=output_note,
         )
 
         estimated_prompt_tokens = fixed_tokens + count_tokens(user_prompt)

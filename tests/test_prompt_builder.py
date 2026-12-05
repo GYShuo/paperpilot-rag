@@ -105,6 +105,27 @@ def test_context_prefers_structured_rows_from_the_table_named_in_the_question(
     assert result.packed_context.citation_map["E2"].chunk == plain.chunk
 
 
+def test_ocr_table_prompt_keeps_citations_when_one_column_is_requested():
+    hit = make_ranked(1, "Table 2: Metrics\nInput: Full text | Overall / Test: 32.80")
+    hit = replace(
+        hit, chunk=hit.chunk.model_copy(update={"kind": "table", "ocr": True})
+    )
+    result = prepare_prompt(
+        "表 2 的 Full text 行，Overall 的 Test 列是什么？请只给该列。",
+        [hit],
+        count_words,
+        ContextBudget(),
+        cited_claims=True,
+    )
+
+    instruction = str(result.messages[-1]["content"]).split("Retrieved evidence:")[1]
+    assert (
+        "citations are required even if the question requests only one value"
+        in instruction
+    )
+    assert "complete Simplified Chinese sentence" in instruction
+
+
 def test_empty_retrieval():
     result = prepare_prompt(
         "Which optimizer?",
