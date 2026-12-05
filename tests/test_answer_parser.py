@@ -230,6 +230,11 @@ def test_legacy_answer_keeps_resolved_sources_without_claims(packed_context):
         ("The rate was 16 percent.", "比率为16%。", True),
         ("The group had 16 people.", "比率为16%。", False),
         ("The estimate was −2.5.", "估计值是 2.5。", False),
+        ("Each participant received $12.", "每位参与者获得 12 美元。", True),
+        ("Each participant received 8 US dollars.", "报酬为 $8。", True),
+        ("The adjustment was -USD 4.50.", "调整金额为 −4.50 美元。", True),
+        ("The grant was US$2.5K.", "资助金额为 2.5K 美元。", True),
+        ("Fig. 4 shows participants receiving $12.", "差额是 4 美元。", False),
     ],
 )
 def test_claims_require_numbers_that_appear_in_cited_evidence(

@@ -19,9 +19,11 @@ class NumericEvidenceError(AnswerValidationError):
 
 _NUMBER = re.compile(
     r"(?<![A-Za-z0-9_])(?<![A-Za-z][_-])"
+    r"(?:(?P<dollar_sign>[+-]?)(?P<dollar_prefix>(?:U\.?S\.?)?\$|USD\b)[ \t]*)?"
     r"(?P<number>[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
     r"(?:[eE][+-]?\d+)?)"
-    r"(?P<suffix>[kK万亿](?![A-Za-z])|%|[ \t]+percent\b)?",
+    r"(?P<suffix>[kK万亿](?![A-Za-z])|%|[ \t]+percent\b)?"
+    r"(?P<dollar_suffix>[ \t]*(?:美元|USD\b|(?:U\.?S\.?[ \t]+)?dollars?\b))?",
     re.IGNORECASE,
 )
 
@@ -30,13 +32,18 @@ def numeric_values(text: str) -> set[tuple[Decimal, str]]:
     values = set()
     for match in _NUMBER.finditer(normalize("NFKC", text).replace("−", "-")):
         suffix = (match["suffix"] or "").strip().casefold()
+        if suffix == "percent":
+            suffix = "%"
+        if match["dollar_prefix"] or match["dollar_suffix"]:
+            suffix += "USD"
+        number = (match["dollar_sign"] or "") + match["number"].replace(",", "")
         try:
-            value = Decimal(match["number"].replace(",", ""))
+            value = Decimal(number)
         except InvalidOperation:
             raise NumericEvidenceError(
                 "Could not normalize the cited number."
             ) from None
-        values.add((value, "%" if suffix == "percent" else suffix))
+        values.add((value, suffix))
     return values
 
 
