@@ -119,10 +119,13 @@
   .message-body, .message p { white-space: pre-wrap; overflow-wrap: anywhere; }
   .question-papers { margin-top: 6px; font-size: 12px; color: var(--muted); }
   .answer-claim + .answer-claim { margin-top: 12px; }
-  .claim-quote {
+  .claim-evidence {
     margin: 5px 0 0; padding: 4px 10px; border-left: 2px solid var(--line);
     color: var(--muted); font-size: 13px;
   }
+  .claim-source { display: flex; align-items: baseline; gap: 6px; overflow-wrap: anywhere; }
+  .claim-source .reference { flex: none; }
+  .claim-quote { margin: 3px 0 0; }
   .source-list { display: grid; gap: 7px; margin-top: 12px; }
   .source { padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; }
   .source summary { cursor: pointer; font-size: 13px; overflow-wrap: anywhere; }
@@ -546,16 +549,17 @@
       const details = element("details", "", "source");
       const id = citation.evidence_id || `E${index + 1}`;
       const page = citation.page_number || String(citation.page || "").match(/\d+/)?.[0];
-      const pageLabel = page ? ` · 第 ${page} 页` : "";
+      const title = citation.paper_title || "引用论文";
+      const label = page ? `${title} · 第 ${page} 页` : title;
       details.append(
-        element("summary", `[${id}] ${citation.paper_title || "引用论文"}${pageLabel}`),
+        element("summary", `[${id}] ${label}`),
         element("p", citation.text || ""),
       );
       if (citation.paper_id) {
-        const label = page ? `打开 PDF 第 ${page} 页 ↗` : "打开 PDF ↗";
-        details.append(paperPdfLink(citation.paper_id, label, page));
+        const pdfLabel = page ? `打开 PDF 第 ${page} 页 ↗` : "打开 PDF ↗";
+        details.append(paperPdfLink(citation.paper_id, pdfLabel, page));
       }
-      references.set(id, details);
+      references.set(id, { details, label, page, paperId: citation.paper_id });
       list.append(details);
     }
     item.append(list);
@@ -570,16 +574,25 @@
         const section = element("div", "", "answer-claim");
         section.append(element("p", claim.text));
         for (const { evidence_id, quote, precise } of claim.citations) {
+          const source = references.get(evidence_id);
+          const evidence = element("figure", "", "claim-evidence");
+          const caption = element("figcaption", "", "claim-source");
+          caption.append(referenceButton(evidence_id, source?.details));
+          if (source?.paperId) {
+            caption.append(paperPdfLink(source.paperId, `${source.label} ↗`, source.page));
+          } else if (source) {
+            caption.append(element("span", source.label));
+          }
           const excerpt = element("blockquote", "", "claim-quote");
-          const reference = referenceButton(evidence_id, references.get(evidence_id));
           if (precise === false) {
             const details = element("details");
             details.append(element("summary", "查看原文段落"), element("p", quote));
-            excerpt.append(reference, details);
+            excerpt.append(details);
           } else {
-            excerpt.append(reference, " ", quote);
+            excerpt.textContent = quote;
           }
-          section.append(excerpt);
+          evidence.append(caption, excerpt);
+          section.append(evidence);
         }
         body.append(section);
       }
@@ -591,7 +604,7 @@
       : result.answer || "服务未返回答案。";
     for (const part of answer.split(/(\[E\d+\])/g)) {
       const id = part.slice(1, -1);
-      const details = references.get(id);
+      const details = references.get(id)?.details;
       body.append(part.startsWith("[") && details ? referenceButton(id, details) : part);
     }
   }
