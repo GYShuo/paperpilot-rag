@@ -141,6 +141,12 @@ def find_table_caption(
     return min(candidates, key=lambda item: item[:3])[3] if candidates else None
 
 
+def numbered_table_caption_key(text: str) -> tuple[bool, str] | None:
+    if (match := _CAPTION.match(text)) is None:
+        return None
+    return bool(match["appendix"]), match["number"].casefold()
+
+
 def _previous_table(
     caption: _Caption | None, tables: list[TableColumns], starts_near_top: bool
 ) -> TableColumns | None:

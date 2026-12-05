@@ -610,6 +610,134 @@ def test_an_uncertain_ocr_cell_does_not_break_the_geometry_of_other_rows(
     ]
 
 
+@pytest.mark.parametrize(
+    "positions",
+    [
+        ((0, 0), (310, 0)),
+        ((0, 0), (310, 14)),
+        ((0, 0), (0, 130)),
+        ((0, 0), (310, 0), (620, 0)),
+    ],
+)
+@pytest.mark.parametrize("hide_second_header", [False, True])
+def test_screenshot_tables_keep_their_own_headers_captions_and_rows(
+    monkeypatch, positions, hide_second_header: bool
+):
+    words = []
+    for number, (dx, dy) in enumerate(positions, start=1):
+        for y, line in (
+            (24, ((24, "Table"), (64, f"{number}:"), (84, f"Report-{number}"))),
+            (48, ((24, "Fold"), (110, f"Count-{number}"), (204, "Total"))),
+            (72, ((24, "Train"), (110, str(31 * number)), (204, "400"))),
+            (96, ((24, "Dev"), (110, str(12 * number)), (204, "100"))),
+        ):
+            if hide_second_header and number == 2 and y == 48:
+                continue
+            for x, value in line:
+                left, top = x + dx, y + dy
+                words.append(
+                    local_ocr._Word(
+                        value,
+                        (left, top, left + max(12, 6 * len(value)), top + 12),
+                        (str(top), "1", "1"),
+                        95,
+                    )
+                )
+    monkeypatch.setattr(local_ocr, "_recognize", lambda *args, **kwargs: words)
+    with pymupdf.open() as document:
+        page = document.new_page(width=230, height=66)
+        paragraphs = local_ocr.recognize_raster_page(page)
+
+    rows = [p for p in paragraphs if p.kind == "table"]
+    if hide_second_header:
+        assert len(rows) == 2 * (len(positions) - 1)
+        assert all(
+            p.text.startswith(("Table 1: Report-1\n", "Table 3: Report-3\n"))
+            for p in rows
+        )
+        assert not any(
+            "Train 31 400 Train" in p.text or "Fold Count-1 Total" in p.text
+            for p in rows
+        )
+        assert any(p.kind == "text" and "24" in p.text for p in paragraphs)
+        return
+    assert len(rows) == 2 * len(positions)
+    for number, (x, y) in enumerate(positions, start=1):
+        current = [
+            p for p in rows if p.text.startswith(f"Table {number}: Report-{number}\n")
+        ]
+        assert [p.text.splitlines()[-1] for p in current] == [
+            f"Fold: Train | Count-{number}: {31 * number} | Total: 400",
+            f"Fold: Dev | Count-{number}: {12 * number} | Total: 100",
+        ]
+        region = current[-1].table_row_region
+        assert region is not None
+        assert (
+            x <= region.left * 920 < x + 35 and x + 215 < region.right * 920 < x + 260
+        )
+        assert y + 85 < region.top * 264 < y + 100 < region.bottom * 264 < y + 125
+
+
+def test_separate_ocr_pass_recovers_a_small_neighboring_table(monkeypatch) -> None:
+    def panel(dx, number, weak_header=False):
+        words = []
+        for y, entries in (
+            (24, ((24, "Table"), (63, f"{number}:"), (85, f"Report-{number}"))),
+            (48, ((24, "Fold"), (110, "Found"), (200, "Total"))),
+            (72, ((24, "Train"), (110, str(17 * number)), (200, "400"))),
+            (96, ((24, "Dev"), (110, str(29 * number)), (200, "100"))),
+        ):
+            for x, value in entries:
+                confidence = 70 if value == "Found" and weak_header else 95
+                word = local_ocr._Word(
+                    value,
+                    (dx + x, y, dx + x + 30, y + 12),
+                    (str(y), "1", "1"),
+                    confidence,
+                )
+                words.append(word)
+        return words
+
+    left, right = panel(0, 1), panel(330, 2, weak_header=True)
+    gutter = (230 + 354) // 2
+
+    def recognize(png, *, sparse):
+        with Image.open(BytesIO(png)) as image:
+            if image.width == 700:
+                return [*left, *right]
+            sx, sy = image.width / (700 - gutter), image.height / 216
+        return [
+            local_ocr._Word(
+                word.text,
+                (
+                    round((word.box[0] - gutter) * sx),
+                    round(word.box[1] * sy),
+                    round((word.box[2] - gutter) * sx),
+                    round(word.box[3] * sy),
+                ),
+                word.line,
+                95,
+            )
+            for word in right
+        ]
+
+    monkeypatch.setattr(local_ocr, "_recognize", recognize)
+    with pymupdf.open() as document:
+        paragraphs = local_ocr.recognize_raster_page(
+            document.new_page(width=175, height=54)
+        )
+
+    rows = [p for p in paragraphs if p.kind == "table"]
+    recovered = next(
+        p for p in rows if p.text.endswith("Fold: Dev | Found: 58 | Total: 100")
+    )
+    assert recovered.text.startswith("Table 2: Report-2\n")
+    assert (
+        recovered.table_row_region is not None
+        and recovered.table_row_region.left > 0.45
+    )
+
+
 @pytest.mark.skipif(which("tesseract") is None, reason="requires local Tesseract")
 @pytest.mark.parametrize("parents_present", [True, False])
 def test_ocr_grouped_table_uses_only_columns_with_unambiguous_parent_names(

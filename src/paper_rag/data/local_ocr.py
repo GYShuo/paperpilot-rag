@@ -20,6 +20,7 @@ from paper_rag.data.pdf_tables import (
     find_table_caption,
     format_table_row,
     is_table_number,
+    numbered_table_caption_key,
     valid_table_headers,
 )
 from paper_rag.schemas import PaperParagraph
@@ -598,7 +599,7 @@ def _grid_from_text(
     )
 
 
-def _text_grids(words: list[_Word], width: int, height: int) -> list[_Grid]:
+def _aligned_text_grids(words: list[_Word], width: int, height: int) -> list[_Grid]:
     rows = _text_rows(words)
     grids = []
     run: list[_NumericRow] = []
@@ -620,6 +621,150 @@ def _text_grids(words: list[_Word], width: int, height: int) -> list[_Grid]:
     return grids
 
 
+def _column_gutters(words: list[_Word]) -> list[int]:
+    if not words:
+        return []
+    min_gap = max(12, 1.8 * median(map(_word_height, words)))
+    gaps = []
+    occupied_right = 0
+    for word in sorted(words, key=lambda item: item.box[0]):
+        left, _, right, _ = word.box
+        if occupied_right and left - occupied_right >= min_gap:
+            gaps.append((left - occupied_right, (left + occupied_right) // 2))
+        occupied_right = max(occupied_right, right)
+    return [center for _, center in sorted(gaps, reverse=True)]
+
+
+def _captioned_numeric_band(
+    words: list[_Word],
+) -> tuple[tuple[bool, str], float, float] | None:
+    rows = _text_rows(words)
+    captions = {
+        key
+        for row in rows
+        if (key := numbered_table_caption_key(_words_text(row))) is not None
+    }
+    if len(captions) != 1:
+        return None
+    numeric = [_numeric_row(row) for row in rows]
+    pairs = [
+        (a.center, b.center)
+        for a, b in pairwise(numeric)
+        if a is not None and b is not None and _same_layout(a, a, b)
+    ]
+    if not pairs:
+        return None
+    return captions.pop(), pairs[0][0], pairs[-1][1]
+
+
+@dataclass(frozen=True)
+class _TableRegion:
+    left: int
+    right: int
+    words: list[_Word]
+    grids: list[_Grid]
+
+
+def _split_table_regions(
+    region: _TableRegion, width: int, height: int
+) -> list[_TableRegion]:
+    # A gutter needs independently aligned tables on either side. A
+    # separately numbered neighbor may have an unreadable header.
+    split = None
+    for gutter in _column_gutters(region.words):
+        left = [word for word in region.words if word.box[2] <= gutter]
+        right = [word for word in region.words if word.box[0] >= gutter]
+        left_grids = _aligned_text_grids(left, width, height)
+        right_grids = _aligned_text_grids(right, width, height)
+        candidates = (
+            _TableRegion(region.left, gutter, left, left_grids),
+            _TableRegion(gutter, region.right, right, right_grids),
+        )
+        if any(
+            a.rows[0] < b.rows[-1] and b.rows[0] < a.rows[-1]
+            for a in left_grids
+            for b in right_grids
+        ):
+            split = candidates
+            break
+        if split is None and (left_grids or right_grids):
+            a = _captioned_numeric_band(left)
+            b = _captioned_numeric_band(right)
+            if a and b and a[0] != b[0] and a[1] < b[2] and b[1] < a[2]:
+                split = candidates
+    if split is None:
+        return [region]
+    left_region, right_region = split
+    return [
+        *_split_table_regions(left_region, width, height),
+        *_split_table_regions(right_region, width, height),
+    ]
+
+
+def _text_regions(words: list[_Word], width: int, height: int) -> list[_TableRegion]:
+    return _split_table_regions(
+        _TableRegion(0, width, words, _aligned_text_grids(words, width, height)),
+        width,
+        height,
+    )
+
+
+def _recognize_table_region(png: bytes, region: _TableRegion) -> list[_Word]:
+    with Image.open(BytesIO(png)) as image:
+        crop = image.crop((region.left, 0, region.right, image.height))
+    scale = min(1.5, _MAX_RENDER_EDGE / max(crop.size))
+    size = (round(crop.width * scale), round(crop.height * scale))
+    revised = _ocr_png(crop.resize(size, Image.Resampling.LANCZOS), [], [], 0)
+    try:
+        words = _recognize(revised, sparse=True)
+    except OCRError:
+        return []
+    x_scale, y_scale = crop.width / size[0], crop.height / size[1]
+    return [
+        replace(
+            word,
+            box=(
+                region.left + round(word.box[0] * x_scale),
+                round(word.box[1] * y_scale),
+                region.left + round(word.box[2] * x_scale),
+                round(word.box[3] * y_scale),
+            ),
+        )
+        for word in words
+    ]
+
+
+def _caption_lines(words: list[_Word]) -> list[list[_Word]]:
+    ordered = sorted(words, key=lambda word: word.box[0])
+    lines = []
+    start = 0
+    for i, (left, right) in enumerate(pairwise(ordered), 1):
+        if (
+            right.text.casefold() in {"table", "appendix"}
+            and right.box[0] - left.box[2] >= 1.8 * _word_height(right)
+            and numbered_table_caption_key(_words_text(ordered[i:])) is not None
+        ):
+            lines.append(ordered[start:i])
+            start = i
+    return [*lines, ordered[start:]]
+
+
+def _has_neighboring_row_label(words: list[_Word], boundary: int) -> bool:
+    label = sorted(
+        (word for word in words if word.center[0] < boundary),
+        key=lambda word: word.box[0],
+    )
+    for i, (a, b) in enumerate(pairwise(label)):
+        if (
+            is_table_number(a.text)
+            and is_table_number(b.text)
+            and b.box[0] - a.box[2] >= _word_height(b)
+            and any(char.isalpha() for word in label[i + 2 :] for char in word.text)
+        ):
+            return True
+    return False
+
+
 def _table_rows(grid: _Grid, words: list[_Word]) -> list[tuple[int, int, str]]:
     inside = [word for word in words if grid.contains(word)]
     headers = list(grid.headers) or _cell_values(
@@ -628,11 +773,16 @@ def _table_rows(grid: _Grid, words: list[_Word]) -> list[tuple[int, int, str]]:
     if not headers or not valid_table_headers(headers):
         return []
     evidence = []
+    mixed_rows = 0
     for top, bottom in pairwise(grid.rows[1:]):
+        if grid.headers and _has_neighboring_row_label(
+            [word for word in inside if top <= word.center[1] < bottom], grid.columns[1]
+        ):
+            mixed_rows += 1
         cells = _cell_values(grid, inside, top, bottom)
         if cells and all(cells) and (text := format_table_row(headers, cells)):
             evidence.append((top, bottom, text))
-    return evidence
+    return evidence if mixed_rows < 2 else []
 
 
 def recognize_raster_page(page: pymupdf.Page) -> list[PaperParagraph]:
@@ -665,17 +815,52 @@ def recognize_raster_page(page: pymupdf.Page) -> list[PaperParagraph]:
             inferred = _aligned_number_grid(region, words)
             if inferred:
                 grids.append(inferred)
-    inferred = _text_grids(words, width, height)
-    if not ranges and not inferred and sum(is_table_number(w.text) for w in words) >= 4:
+    regions = _text_regions(words, width, height)
+    if (
+        not ranges
+        and not any(region.grids for region in regions)
+        and sum(is_table_number(w.text) for w in words) >= 4
+    ):
         try:
             sparse_words = _recognize(png, sparse=True)
         except OCRError:
             sparse_words = []
         if comparison is not None and sparse_words:
             sparse_words = _check_enhanced_words(sparse_words, comparison, sparse=True)
-        inferred = _text_grids(sparse_words, width, height)
-        if inferred:
+        sparse_regions = _text_regions(sparse_words, width, height)
+        if any(region.grids for region in sparse_regions):
             words = sparse_words
+            regions = sparse_regions
+    inferred = [grid for region in regions for grid in region.grids]
+    if len(regions) > 1:
+        for region in regions:
+            if region.grids or any(
+                region.left <= grid.columns[0] and grid.columns[-1] <= region.right
+                for grid in grids
+            ):
+                continue
+            local = _require_numeric_agreement(
+                _recognize_table_region(png, region), region.words
+            )
+            recovered = [
+                g
+                for g in _aligned_text_grids(local, width, height)
+                if _table_rows(g, local)
+            ]
+            if recovered:
+                inferred.extend(recovered)
+                words = [
+                    *[
+                        word
+                        for word in words
+                        if not any(g.contains(word) for g in recovered)
+                    ],
+                    *[
+                        word
+                        for word in local
+                        if any(g.contains(word) for g in recovered)
+                    ],
+                ]
     for grid in inferred:
         groups = any(" / " in header for header in grid.headers)
         if groups:
@@ -690,7 +875,11 @@ def recognize_raster_page(page: pymupdf.Page) -> list[PaperParagraph]:
 
     paragraphs = []
     blocks = []
-    for line in lines.values():
+    for line in (
+        part
+        for words_on_line in lines.values()
+        for part in _caption_lines(words_on_line)
+    ):
         if all(word.confidence >= _MIN_CONFIDENCE for word in line):
             text = _words_text(line)
             paragraphs.append(
