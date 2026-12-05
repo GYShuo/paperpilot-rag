@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from paper_rag.api.main import QA_ERROR_HEADER, AskResponse
 from paper_rag.evaluation.pdf_qa_evaluator import (
+    EvidencePassage,
     Suite,
     check_answer,
     run_case,
@@ -78,6 +79,27 @@ def test_comparison_checks_facts_excerpts_and_links(suite, mismatch):
     assert {name for name, passed in result["checks"].items() if not passed} == (
         {failed_check} if failed_check else set()
     )
+
+
+def test_each_paper_can_use_an_equivalent_reference_passage(suite):
+    original = next(case for case in suite.cases if case.id == "compare-demographics")
+    first, second = original.evidence
+    alternative = EvidencePassage(
+        page=2, quote="Participants included 14 women and 14 men."
+    )
+    first = first.model_copy(update={"alternatives": [alternative]})
+    case = original.model_copy(update={"evidence": [first, second]})
+    payload = mock_comparison_response(case, suite)
+    payload["citations"][0].update(page_number=2, text=alternative.quote)
+
+    assert check_answer(case, suite.papers, AskResponse.model_validate(payload))[
+        "reference_excerpts"
+    ]
+
+    payload["citations"][1]["text"] = alternative.quote
+    assert not check_answer(case, suite.papers, AskResponse.model_validate(payload))[
+        "reference_excerpts"
+    ]
 
 
 @pytest.mark.parametrize(

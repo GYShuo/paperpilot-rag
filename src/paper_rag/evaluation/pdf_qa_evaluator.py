@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 from fastapi.testclient import TestClient
 from httpx2 import HTTPError as TestClientHTTPError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from paper_rag.api.main import QA_ERROR_HEADER, AskResponse
 from paper_rag.data.pdf_parser import parse_paper_pdf
@@ -25,10 +25,20 @@ class Paper(BaseModel):
     paper_id: str
 
 
-class Evidence(BaseModel):
-    paper: str
+class EvidencePassage(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     page: int = Field(ge=1)
     quote: str = Field(min_length=1)
+
+
+class Evidence(EvidencePassage):
+    paper: str
+    alternatives: list[EvidencePassage] = Field(default_factory=list)
+
+    @property
+    def passages(self) -> tuple[EvidencePassage, ...]:
+        return (self, *self.alternatives)
 
 
 class Case(BaseModel):
@@ -84,10 +94,13 @@ def validate_references(suite: Suite, pdf_dir: Path) -> None:
                     f"{case.id}: a key-fact pattern misses its own reference answer"
                 )
         for item in case.evidence:
-            if normalized(item.quote) not in pages[item.paper].get(item.page, ""):
-                raise ValueError(
-                    f"{case.id}: reference excerpt missing on page {item.page}"
-                )
+            for passage in item.passages:
+                if normalized(passage.quote) not in pages[item.paper].get(
+                    passage.page, ""
+                ):
+                    raise ValueError(
+                        f"{case.id}: reference excerpt missing on page {passage.page}"
+                    )
 
 
 def check_answer(
@@ -119,8 +132,11 @@ def check_answer(
     checks["reference_excerpts"] = all(
         any(
             citation.paper_id == papers[item.paper].paper_id
-            and citation.page_number == item.page
-            and normalized(item.quote) in normalized(citation.text)
+            and any(
+                citation.page_number == passage.page
+                and normalized(passage.quote) in normalized(citation.text)
+                for passage in item.passages
+            )
             for citation in citations
         )
         for item in case.evidence

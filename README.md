@@ -114,6 +114,15 @@ uv run --locked python scripts/evaluate_pdf_qa.py --revision "$(git rev-parse HE
 
 自动检查核对可答性、中文输出、关键字段与原文证据摘录，跨篇事实的语义归属仍需要人工复核。两篇 PDF 的结果用于观察回归，发布质量需要独立题集验证。
 
+可用 `--suite` 和 `--pdf-dir` 评测其他论文。仓库提供六道来自两篇 ACL Anthology 论文的独立试用题。将原文分别保存为 `QASPER.pdf` 和 `SciFact.pdf` 并导入待评测的论文库。评测器会核对 PDF 指纹和参考证据所在页。[QASPER 原文](https://aclanthology.org/2021.naacl-main.365.pdf) · [SciFact 原文](https://aclanthology.org/2020.emnlp-main.609.pdf)
+
+```sh
+uv run --locked python scripts/evaluate_pdf_qa.py \
+  --suite data/benchmarks/pdf_qa_zh_acl_v1.json --pdf-dir /path/to/pdfs
+```
+
+如果使用 `PAPERPILOT_DATA_DIR` 隔离评测库，导入和评测时使用同一个目录。自定义题集的默认报告文件名带题集指纹，也可以用 `--report` 指定路径。
+
 报告会按原因汇总问答请求错误。模型限流返回 `429`，服务提供有效等待时间时会附带 `Retry-After`。模型超时返回 `504`。模型无法连接、输出被截断或引用校验失败时，`X-PaperPilot-Error` 会给出不同的错误码供排查。
 
 工作台会保留请求失败的问题。模型服务提供有效等待时间时，页面会显示本机时间的可重试时刻。

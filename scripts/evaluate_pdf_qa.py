@@ -85,10 +85,19 @@ def write_checkpoint(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Evaluate Chinese QA on the bundled PDFs."
+    parser = argparse.ArgumentParser(description="Evaluate Chinese QA on PDFs.")
+    parser.add_argument(
+        "--suite", type=Path, default=SUITE_PATH, help="Use a JSON question suite."
     )
-    parser.add_argument("--report", type=Path, default=DEFAULT_REPORT)
+    parser.add_argument(
+        "--pdf-dir",
+        type=Path,
+        default=ROOT / "paper_pdf",
+        help="Directory of reference PDFs.",
+    )
+    parser.add_argument(
+        "--report", type=Path, help="Write the evaluation checkpoint here."
+    )
     parser.add_argument(
         "--base-url", help="Use a running server instead of the local app."
     )
@@ -104,9 +113,23 @@ def main() -> int:
     if not math.isfinite(args.delay_seconds) or args.delay_seconds < 0:
         parser.error("--delay-seconds must be finite and nonnegative")
 
-    raw_suite = SUITE_PATH.read_bytes()
-    suite = Suite.model_validate_json(raw_suite)
-    validate_references(suite, ROOT / "paper_pdf")
+    try:
+        raw_suite = args.suite.read_bytes()
+        suite = Suite.model_validate_json(raw_suite)
+        validate_references(suite, args.pdf_dir)
+    except (OSError, ValueError) as exc:
+        parser.error(f"Cannot validate the question suite and PDFs: {exc}")
+    suite_digest = sha256(raw_suite).hexdigest()
+    if args.report is None:
+        args.report = (
+            DEFAULT_REPORT
+            if args.suite.resolve() == SUITE_PATH
+            else (
+                DEFAULT_REPORT.with_name(
+                    f"{args.suite.stem}.{suite_digest[:10]}.report.json"
+                )
+            )
+        )
     requested = set(args.case or ())
     if requested - {case.id for case in suite.cases}:
         parser.error(
@@ -171,8 +194,8 @@ def main() -> int:
             )
 
         metadata = {
-            "suite": SUITE_PATH.name,
-            "suite_sha256": sha256(raw_suite).hexdigest(),
+            "suite": args.suite.name,
+            "suite_sha256": suite_digest,
             "revision": revision,
             "generation": config,
             "target_sha256": target,

@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "papers": {
+    "qasper": {
+      "filename": "QASPER.pdf",
+      "paper_id": "pdf-b15b4378988ed4e553dd312eaf334411abcf1fb28c53b846d360435eb55cd193"
+    },
+    "scifact": {
+      "filename": "SciFact.pdf",
+      "paper_id": "pdf-e51a1fab569f2dcb00f7806fe95094e25a34c027140709725d3d05b7a0af9ac7"
+    }
+  },
+  "cases": [
+    {
+      "id": "qasper-question-writers",
+      "category": "single",
+      "papers": ["qasper"],
+      "question": "QASPER 的提问者在写问题前只能看到对应论文的哪些部分？",
+      "reference_answer": "只能看到论文的标题和摘要。",
+      "answer_patterns": ["标题|题目|title", "摘要|abstract"],
+      "evidence": [{"paper": "qasper", "page": 1, "quote": "only the title and abstract", "alternatives": [{"page": 2, "quote": "follow-up questions given titles and abstracts"}]}]
+    },
+    {
+      "id": "qasper-evidence-types",
+      "category": "single",
+      "papers": ["qasper"],
+      "question": "QASPER 在收集可答问题的证据时，标注者可以从正文中选哪三种形式的材料？",
+      "reference_answer": "文本、表格和图。",
+      "answer_patterns": ["文本|文字|text", "表格|表|tables?", "图|figures?"],
+      "evidence": [{"paper": "qasper", "page": 2, "quote": "text, tables, or figures as evidence"}]
+    },
+    {
+      "id": "scifact-claim-seeds",
+      "category": "single",
+      "papers": ["scifact"],
+      "question": "构建 SciFact 时，标注者从论文中的哪一类句子改写出独立的科学陈述？",
+      "reference_answer": "从论文中的引用句改写。",
+      "answer_patterns": ["引用句|引文句|引用.{0,6}句子|引文.{0,6}句子|citation sentences"],
+      "evidence": [{"paper": "scifact", "page": 2, "quote": "citation sentences"}]
+    },
+    {
+      "id": "scifact-oracle-input",
+      "category": "single",
+      "papers": ["scifact"],
+      "question": "在 SciFact 的 Oracle abstract 评估中，正确的证据摘要是直接给系统的，还是要系统自行从语料里检索？",
+      "reference_answer": "正确的证据摘要直接提供给系统。",
+      "answer_patterns": ["提供|给出|给定|直接给|预先给"],
+      "evidence": [{"paper": "scifact", "page": 5, "quote": "gold evidence abstracts E(c) are provided"}]
+    },
+    {
+      "id": "compare-example-counts",
+      "category": "comparison",
+      "papers": ["qasper", "scifact"],
+      "question": "QASPER 论文报告收集了多少道问题？SciFact 论文报告构建了多少条科学陈述？请分别给出精确数量。",
+      "reference_answer": "QASPER 有 5,049 道问题，SciFact 有 1,409 条科学陈述。",
+      "answer_patterns": ["(?<!\\d)5[ ,，]?049(?!\\d)", "(?<!\\d)1[ ,，]?409(?!\\d)"],
+      "evidence": [
+        {"paper": "qasper", "page": 1, "quote": "5,049 questions over 1,585", "alternatives": [{"page": 2, "quote": "5,049 questions over 1,585"}]},
+        {"paper": "scifact", "page": 2, "quote": "dataset of 1,409 scientific claims"}
+      ]
+    },
+    {
+      "id": "missing-qasper-annotation-timestamp",
+      "category": "unanswerable",
+      "papers": ["qasper"],
+      "question": "QASPER 论文中，第一道题开始标注的原始时间戳是什么？只回答正文明确列出的带时区时间戳。",
+      "reference_answer": "论文未报告第一道题开始标注的原始时间戳。"
+    }
+  ]
+}
