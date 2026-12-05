@@ -62,20 +62,10 @@ def _refine_corners(
     )
 
 
-def _paper_corners(image: Image.Image) -> NDArray[np.float64] | None:
-    # Find a complete bright sheet on a darker surround. Use a small image so
-    # detection costs little on ordinary scans and screenshots.
-    thumbnail = image.copy()
-    thumbnail.thumbnail((640, 640), Image.Resampling.BOX)
-    width, height = thumbnail.size
-    if min(width, height) < 96:
-        return None
-    pixels = np.asarray(thumbnail.filter(ImageFilter.GaussianBlur(1.25)))
-    border = np.concatenate((pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]))
-    background, paper = float(np.median(border)), float(np.percentile(pixels, 85))
-    if paper < 145 or paper - background < 50:
-        return None
-    threshold = (background + paper) / 2
+def _corners_at_threshold(
+    pixels: NDArray[np.uint8], threshold: float
+) -> NDArray[np.float64] | None:
+    height, width = pixels.shape
     bright = pixels > threshold
     y, x = np.nonzero(bright)
     if not x.size:
@@ -115,7 +105,28 @@ def _paper_corners(image: Image.Image) -> NDArray[np.float64] | None:
         or np.any(fitted >= (width - 1, height - 1))
     ):
         return None
-    return (fitted + 0.5) * (np.asarray(image.size) / (width, height))
+    return fitted + 0.5
+
+
+def _paper_corners(image: Image.Image) -> NDArray[np.float64] | None:
+    # Find a complete bright sheet on a darker surround. Use a small image so
+    # detection costs little on ordinary scans and screenshots.
+    thumbnail = image.copy()
+    thumbnail.thumbnail((640, 640), Image.Resampling.BOX)
+    if min(thumbnail.size) < 96:
+        return None
+    pixels = np.asarray(thumbnail.filter(ImageFilter.GaussianBlur(1.25)))
+    border = np.concatenate((pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]))
+    background, paper = float(np.median(border)), float(np.percentile(pixels, 85))
+    if paper < 145 or paper - background < 50:
+        return None
+    # A brighter cutoff can exclude reflections when the surround is uneven.
+    for fraction in (0.5, 0.6, 2 / 3):
+        threshold = background + fraction * (paper - background)
+        corners = _corners_at_threshold(pixels, threshold)
+        if corners is not None:
+            return corners * (np.asarray(image.size) / thumbnail.size)
+    return None
 
 
 def _camera_aspect(

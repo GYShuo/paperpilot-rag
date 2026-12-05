@@ -88,6 +88,18 @@ def test_recovers_sheet_proportions_from_a_pinhole_camera_view() -> None:
     assert width / height == pytest.approx(sheet.width / sheet.height, rel=0.03)
 
 
+def test_rectifies_a_sheet_when_a_lighter_patch_reaches_the_photo_edge() -> None:
+    view = _VIEWS[0]
+    photo = _photograph(Image.new("L", _SHEET_SIZE, 239), view)
+    ImageDraw.Draw(photo).rectangle((0, 10, 28, 160), fill=165)
+
+    raster = prepare_raster(photo)
+
+    region = raster.row_region(0, 0, *raster.image.size)
+    assert raster.perspective_corrected and region and region.quad
+    assert region.quad[0] == pytest.approx(_photo_point(view, 0, 0), abs=0.012)
+
+
 @pytest.mark.skipif(which("tesseract") is None, reason="requires local Tesseract")
 @pytest.mark.parametrize(("view", "ruled"), [(_VIEWS[0], True), (_VIEWS[1], False)])
 def test_reads_phone_photo_table_and_highlights_its_original_row(
