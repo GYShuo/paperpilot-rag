@@ -7,7 +7,7 @@ import pymupdf
 
 from paper_rag.data.normalizer import clean_text
 from paper_rag.data.pdf_tables import extract_table_rows
-from paper_rag.schemas import PaperDocument, PaperParagraph, PaperSection
+from paper_rag.schemas import PageRegion, PaperDocument, PaperParagraph, PaperSection
 
 
 class PaperPDFError(ValueError):
@@ -100,10 +100,25 @@ def _page_paragraphs(page: pymupdf.Page) -> list[PaperParagraph]:
         PaperParagraph(paragraph_index=index, text=block.text)
         for index, block in enumerate(ordered)
     ]
-    paragraphs.extend(
-        PaperParagraph(paragraph_index=index, text=row, kind="table")
-        for index, row in enumerate(extract_table_rows(page), start=len(paragraphs))
-    )
+    visible = page.rect
+    for row in extract_table_rows(page):
+        box = (pymupdf.Rect(row.box) * page.rotation_matrix) & visible
+        region = None
+        if not box.is_empty:
+            region = PageRegion(
+                left=(box.x0 - visible.x0) / visible.width,
+                top=(box.y0 - visible.y0) / visible.height,
+                right=(box.x1 - visible.x0) / visible.width,
+                bottom=(box.y1 - visible.y0) / visible.height,
+            )
+        paragraphs.append(
+            PaperParagraph(
+                paragraph_index=len(paragraphs),
+                text=row.text,
+                kind="table",
+                table_row_region=region,
+            )
+        )
     return paragraphs
 
 

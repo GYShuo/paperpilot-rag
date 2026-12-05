@@ -337,7 +337,14 @@ def chunk_paper_by_sentence(
                 sentence_count=1,
                 oversize_sentence=token_count > max_tokens,
             )
-            chunks.append(chunk.model_copy(update={"kind": "table"}))
+            chunks.append(
+                chunk.model_copy(
+                    update={
+                        "kind": "table",
+                        "table_row_region": paragraph.table_row_region,
+                    }
+                )
+            )
             chunk_index += 1
 
     return chunks

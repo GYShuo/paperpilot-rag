@@ -1,5 +1,6 @@
 import re
 from dataclasses import dataclass
+from itertools import pairwise
 
 import pymupdf
 
@@ -21,6 +22,12 @@ class Word:
     y: float
     height: float
     text: str
+
+
+@dataclass(frozen=True)
+class TableRow:
+    text: str
+    box: Box
 
 
 def _cell_lines(cell: Box | None, words: list[Word]) -> CellLines:
@@ -60,6 +67,18 @@ def _row_cells(columns: list[CellLines]) -> list[list[str]]:
     if any(max(y for y, _ in row) - min(y for y, _ in row) > 3 for row in rows):
         return []
     return [[text for _, text in row] for row in rows]
+
+
+def _row_regions(bounds: Box, columns: list[CellLines], count: int) -> list[Box]:
+    if count <= 1:
+        return [bounds] * count
+    # For stacked lines in one detected row, put the edges between baselines.
+    centers = [
+        sum(y for y, _ in line) / len(line) for line in zip(*columns, strict=True)
+    ]
+    x0, y0, x1, y1 = bounds
+    edges = [y0, *((a + b) / 2 for a, b in pairwise(centers)), y1]
+    return [(x0, top, x1, bottom) for top, bottom in pairwise(edges)]
 
 
 def _table_caption(page: pymupdf.Page, bbox: Box) -> str:
@@ -180,8 +199,11 @@ def _subtable_body_rows(headers: list[str], row: list[CellLines]) -> list[list[s
 
 
 def _subtable_rows(
-    header: list[CellLines], grid: list[list[CellLines]], caption: str
-) -> list[str] | None:
+    header: list[CellLines],
+    grid: list[list[CellLines]],
+    bounds: list[Box],
+    caption: str,
+) -> list[TableRow] | None:
     first = _header_labels(header)
     if not first or not first[0]:
         return None
@@ -216,8 +238,12 @@ def _subtable_rows(
         headers = [labels[i] for i in occupied]
         if not _valid_headers(headers):
             continue
-        for row in band:
-            for values in _subtable_body_rows(headers, [row[i] for i in occupied]):
+        for row, box in zip(band, bounds[start:end], strict=True):
+            columns = [row[i] for i in occupied]
+            body = _subtable_body_rows(headers, columns)
+            for values, region in zip(
+                body, _row_regions(box, columns, len(body)), strict=True
+            ):
                 fields: list[tuple[str, str]] = []
                 # The grid may merge a category and its percent into one cell.
                 # Split only a labeled value with an explicit trailing percent.
@@ -238,11 +264,16 @@ def _subtable_rows(
                     continue
                 text = _format_row(keys, [cell for _, cell in fields])
                 if text:
-                    evidence.append(f"Subtable {number}\n{text}")
-    return [f"{caption}\n{row}" if caption else row for row in evidence]
+                    subtable = f"Subtable {number}\n{text}"
+                    evidence.append(
+                        TableRow(
+                            f"{caption}\n{subtable}" if caption else subtable, region
+                        )
+                    )
+    return evidence
 
 
-def extract_table_rows(page: pymupdf.Page) -> list[str]:
+def extract_table_rows(page: pymupdf.Page) -> list[TableRow]:
     """Read numeric tables using cell boundaries and the page's words."""
     try:
         tables = page.find_tables().tables
@@ -261,12 +292,13 @@ def extract_table_rows(page: pymupdf.Page) -> list[str]:
         header_boxes = table.header.cells
         header_cells = [_cell_lines(cell, words) for cell in header_boxes]
         data_rows = table.rows if table.header.external else table.rows[1:]
+        bounds = [row.bbox for row in data_rows]
         row_boxes = [row.cells for row in data_rows]
         grid = [[_cell_lines(cell, words) for cell in row] for row in row_boxes]
         if any(len(row) != len(header_cells) for row in grid):
             continue
         caption = _table_caption(page, table.bbox)
-        subtables = _subtable_rows(header_cells, grid, caption)
+        subtables = _subtable_rows(header_cells, grid, bounds, caption)
         if subtables is not None:
             evidence.extend(subtables)
             continue
@@ -293,11 +325,20 @@ def extract_table_rows(page: pymupdf.Page) -> list[str]:
                 continue
             headers, start = grouped
             grid = grid[start:]
+            bounds = bounds[start:]
         if not _valid_headers(headers):
             continue
-        for row in grid:
-            for cells in _row_cells(row):
+        for row, box in zip(grid, bounds, strict=True):
+            body = _row_cells(row)
+            for cells, region in zip(
+                body, _row_regions(box, row, len(body)), strict=True
+            ):
                 text = _format_row(headers, cells)
                 if text:
-                    evidence.append(f"{caption}\n{text}" if caption else text)
-    return list(dict.fromkeys(evidence))
+                    evidence.append(
+                        TableRow(f"{caption}\n{text}" if caption else text, region)
+                    )
+    unique = {}
+    for row in evidence:
+        unique.setdefault(row.text, row)
+    return list(unique.values())

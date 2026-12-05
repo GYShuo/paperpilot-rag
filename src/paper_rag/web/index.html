@@ -132,6 +132,7 @@
   .source summary { cursor: pointer; font-size: 13px; overflow-wrap: anywhere; }
   .source p { margin: 8px 0; font-size: 13px; }
   .source a { font-size: 13px; }
+  .source-actions { display: flex; flex-wrap: wrap; gap: 6px 14px; }
   .reference {
     padding: 0 3px; border: 0; border-radius: 4px;
     background: var(--soft); color: var(--green); font: inherit;
@@ -242,10 +243,10 @@
     return node;
   }
 
-  function paperPdfLink(paperId, label, page) {
+  function paperPdfLink(paperId, label, page, locationUrl) {
     const link = element("a", label);
-    link.href = `/papers/${encodeURIComponent(paperId)}/pdf`;
-    if (page) link.hash = `page=${encodeURIComponent(page)}`;
+    link.href = locationUrl || `/papers/${encodeURIComponent(paperId)}/pdf`;
+    if (page && !locationUrl) link.hash = `page=${encodeURIComponent(page)}`;
     link.target = "_blank";
     link.rel = "noopener";
     return link;
@@ -552,6 +553,7 @@
       const page = citation.page_number || String(citation.page || "").match(/\d+/)?.[0];
       const title = citation.paper_title || "引用论文";
       const isTable = citation.kind === "table";
+      const locationUrl = isTable ? citation.location_url : null;
       const location = page ? `${title} · 第 ${page} 页` : title;
       const label = isTable ? `${location} · 表格行` : location;
       details.append(
@@ -560,9 +562,14 @@
       );
       if (citation.paper_id) {
         const pdfLabel = page ? `打开 PDF 第 ${page} 页 ↗` : "打开 PDF ↗";
-        details.append(paperPdfLink(citation.paper_id, pdfLabel, page));
+        const actions = element("div", "", "source-actions");
+        if (locationUrl) {
+          actions.append(paperPdfLink(citation.paper_id, "定位表格行 ↗", page, locationUrl));
+        }
+        actions.append(paperPdfLink(citation.paper_id, pdfLabel, page));
+        details.append(actions);
       }
-      references.set(id, { details, label, page, paperId: citation.paper_id, isTable });
+      references.set(id, { details, label, page, paperId: citation.paper_id, isTable, locationUrl });
       list.append(details);
     }
     item.append(list);
@@ -582,7 +589,9 @@
           const caption = element("figcaption", "", "claim-source");
           caption.append(referenceButton(evidence_id, source?.details));
           if (source?.paperId) {
-            caption.append(paperPdfLink(source.paperId, `${source.label} ↗`, source.page));
+            const sourceLink = paperPdfLink(source.paperId, `${source.label} ↗`, source.page, source.locationUrl);
+            if (source.locationUrl) sourceLink.setAttribute("aria-label", `${source.label}，定位原文行`);
+            caption.append(sourceLink);
           } else if (source) {
             caption.append(element("span", source.label));
           }

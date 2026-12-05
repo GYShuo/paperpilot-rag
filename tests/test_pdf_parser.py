@@ -87,6 +87,12 @@ def test_table_rows_keep_column_labels_and_exact_values_through_chunking(
         "Table 2: Claim labels.\nFold: Dev | SUPPORTS: 124 | All: 300",
         "Table 2: Claim labels.\nFold: All | SUPPORTS: 556 | All: 1,409",
     ]
+    regions = [row.model_dump().get("table_row_region") for row in table_rows]
+    assert all(regions)
+    assert regions[0]["bottom"] <= regions[1]["top"]
+    assert regions[1]["bottom"] <= regions[2]["top"]
+    for region, y in zip(regions, (143, 165, 192), strict=True):
+        assert region["top"] * 842 < y < region["bottom"] * 842
 
 
 @pytest.mark.parametrize("split_header", [False, True])

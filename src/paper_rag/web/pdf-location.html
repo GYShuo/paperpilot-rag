@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f7f6f1">
+<title>PaperPilot · 表格行定位</title>
+<style>
+  :root {
+    color-scheme: light;
+    --ink: #223227;
+    --muted: #56645b;
+    --green: #28553f;
+    --line: #d8dfd4;
+    --paper: #fffefa;
+    --canvas: #f7f6f1;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    color: var(--ink);
+    background: var(--canvas);
+    font: 16px/1.55 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  main { max-width: 1000px; margin-inline: auto; padding: clamp(18px, 4vw, 46px); }
+  h1 { margin: 0 0 8px; font-size: clamp(22px, 4vw, 32px); line-height: 1.2; overflow-wrap: anywhere; }
+  p { margin: 0; color: var(--muted); }
+  a { color: var(--green); }
+  :focus-visible { outline: 3px solid #547b62; outline-offset: 3px; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 22px; margin-block: 19px 14px; }
+  .magnify { display: inline-flex; gap: 7px; align-items: center; min-height: 28px; }
+  .magnify input { width: 17px; height: 17px; margin: 0; accent-color: var(--green); }
+  .viewport {
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--paper);
+  }
+  figure { position: relative; width: min(100%, ${display_width}px); margin: 0 auto; }
+  main:has(#zoom:checked) figure { width: calc(${display_width}px * 1.5); }
+  img { display: block; width: 100%; height: auto; }
+  #row-marker {
+    position: absolute;
+    left: $left;
+    top: $top;
+    width: $mark_width;
+    height: $mark_height;
+    outline: 2px solid #3b7554;
+    background: #74bc701e;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>$title</h1>
+  <p>第 $page 页 · 引用的表格行</p>
+  <div class="toolbar">
+    <a href="$pdf_url">打开完整 PDF</a>
+    <label class="magnify"><input id="zoom" type="checkbox">放大预览</label>
+  </div>
+  <div class="viewport" tabindex="0" role="region" aria-label="标出引用行的 PDF 原文预览">
+    <figure>
+      <img src="data:image/png;base64,$png" width="$width" height="$height" alt="标出引用行的 PDF 第 $page 页局部">
+      <span id="row-marker" aria-hidden="true"></span>
+    </figure>
+  </div>
+</main>
+</body>
+</html>

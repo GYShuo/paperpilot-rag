@@ -1,5 +1,6 @@
 import json
 import re
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from time import monotonic, sleep
@@ -16,11 +17,13 @@ from pydantic import AnyHttpUrl
 
 from paper_rag.api import main as api
 from paper_rag.api.main import QA_ERROR_HEADER, create_app
+from paper_rag.api.pdf_location import render_pdf_location
 from paper_rag.api.web import app as workspace_app
 from paper_rag.data.library_snapshot import backup_library, restore_library
 from paper_rag.data.paper_library import PaperLibrary
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
+from paper_rag.schemas import PageRegion
 
 ENGLISH_QUERY = "How many participants were in each study?"
 CHINESE_QUESTION = "每篇研究各有多少名參與者？"
@@ -157,6 +160,44 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(workspace):
     assert citation["text"] == row
     assert citation["source_url"] == f"http://testserver/papers/{paper_id}/pdf#page=2"
     assert result["claims"][0]["citations"][0]["quote"] == row
+    location = citation.get("location_url")
+    assert location
+    preview = client.get(location)
+    assert preview.status_code == 200, preview.text
+    assert 'id="row-marker"' in preview.text
+    assert "data:image/png;base64," in preview.text
+    assert f"/papers/{paper_id}/pdf#page=2" in preview.text
+    url = httpx.URL(location)
+    assert client.get(str(url.copy_merge_params({"page": 3}))).status_code == 404
+    assert (
+        client.get(str(url.copy_merge_params({"box": "nan,0,1,1"}))).status_code == 422
+    )
+
+
+def test_location_marker_covers_the_requested_region_of_a_rotated_pdf():
+    with pymupdf.open() as document:
+        page = document.new_page(width=400, height=600)
+        page.draw_rect(pymupdf.Rect(80, 230, 110, 255), fill=(1, 0, 0), color=None)
+        page.set_rotation(90)
+        data = document.tobytes()
+
+    html = render_pdf_location(
+        data,
+        1,
+        PageRegion(left=345 / 600, top=80 / 400, right=370 / 600, bottom=110 / 400),
+        "<PDF title>",
+        "/papers/example/pdf#page=1",
+    )
+    assert "&lt;PDF title&gt;" in html
+    png = re.search(r'data:image/png;base64,([^"]+)', html)
+    image = pymupdf.Pixmap(b64decode(png[1]))
+    css = html.split("#row-marker {", 1)[1].split("}", 1)[0]
+    left, top, width, height = [
+        float(value) for value in re.findall(r"[\d.]+(?=%)", css)
+    ]
+    x = round((left + width / 2) * image.width / 100)
+    y = round((top + height / 2) * image.height / 100)
+    assert image.pixel(x, y) == (255, 0, 0)
 
 
 @pytest.mark.parametrize(

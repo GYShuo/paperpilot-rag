@@ -1,6 +1,21 @@
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+
+class PageRegion(BaseModel):
+    """A rectangle in fractions of the displayed PDF page."""
+
+    left: float = Field(ge=0, lt=1)
+    top: float = Field(ge=0, lt=1)
+    right: float = Field(gt=0, le=1)
+    bottom: float = Field(gt=0, le=1)
+
+    @model_validator(mode="after")
+    def validate_order(self) -> Self:
+        if self.left >= self.right or self.top >= self.bottom:
+            raise ValueError("A page region must have positive width and height.")
+        return self
 
 
 class PaperParagraph(BaseModel):
@@ -9,6 +24,7 @@ class PaperParagraph(BaseModel):
     paragraph_index: int
     text: str
     kind: Literal["text", "table"] = "text"
+    table_row_region: PageRegion | None = None
 
 
 class PaperSection(BaseModel):
@@ -125,6 +141,7 @@ class SentenceTokenChunk(BaseModel):
     token_count: int
     sentence_count: int
     kind: Literal["text", "table"] = "text"
+    table_row_region: PageRegion | None = None
 
     # True when this chunk contains one sentence exceeding
     # the normal token budget.

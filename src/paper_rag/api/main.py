@@ -3,17 +3,18 @@ from contextlib import asynccontextmanager
 from datetime import UTC
 from email.utils import format_datetime, parsedate_to_datetime
 from functools import cache
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from ipaddress import ip_address
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import perf_counter
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from paper_rag.api.pdf_location import parse_page_region, render_pdf_location
 from paper_rag.api.uploads import store_pdf
 from paper_rag.data.import_jobs import ImportJob, ImportJobs, ImportKind, ImportStatus
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
@@ -114,6 +115,7 @@ class CitationResponse(BaseModel):
     source_url: str
     text: str
     kind: Literal["text", "table"] = "text"
+    location_url: str | None = None
 
 
 class ClaimCitationResponse(BaseModel):
@@ -345,6 +347,47 @@ def create_app(
             content_disposition_type="inline",
         )
 
+    @app.get("/papers/{paper_id}/pdf-location", response_class=HTMLResponse)
+    def show_pdf_location(
+        paper_id: str,
+        request: Request,
+        page: Annotated[int, Query(ge=1, le=MAX_PDF_PAGES)],
+        box: Annotated[str, Query(max_length=120)],
+    ) -> HTMLResponse:
+        record = get_papers([paper_id])[0]
+        try:
+            region = parse_page_region(box)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="表格行坐标无效。") from exc
+        try:
+            data = Path(record.pdf_path).read_bytes()
+        except (FileNotFoundError, IsADirectoryError) as exc:
+            raise HTTPException(status_code=404, detail="原文 PDF 不可用。") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="原文 PDF 无法读取。") from exc
+        if sha256(data).hexdigest() != record.sha256:
+            raise HTTPException(status_code=409, detail="原文 PDF 已变化，请重新入库。")
+
+        pdf_url = request.url_for("get_paper_pdf", paper_id=paper_id).path
+        try:
+            with import_lock:
+                html = render_pdf_location(
+                    data, page, region, record.title, f"{pdf_url}#page={page}"
+                )
+        except IndexError as exc:
+            raise HTTPException(
+                status_code=404, detail="找不到引用的 PDF 页。"
+            ) from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail="无法生成表格行预览。") from exc
+        return HTMLResponse(
+            html,
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'",
+            },
+        )
+
     @app.post("/papers", status_code=201, responses={200: {"model": UploadResponse}})
     def upload_paper(file: UploadFile, response: Response) -> UploadResponse:
         with import_lock:
@@ -465,6 +508,17 @@ def create_app(
             chunk = citation.chunk
             page_number = chunk.section_index + 1
             pdf_url = request.url_for("get_paper_pdf", paper_id=chunk.paper_id)
+            location_url = None
+            if chunk.kind == "table" and (region := chunk.table_row_region):
+                location = request.url_for(
+                    "show_pdf_location", paper_id=chunk.paper_id
+                ).include_query_params(
+                    page=page_number,
+                    box=",".join(
+                        map(str, (region.left, region.top, region.right, region.bottom))
+                    ),
+                )
+                location_url = f"{location.path}?{location.query}"
             citations.append(
                 CitationResponse(
                     evidence_id=citation.evidence_id,
@@ -475,6 +529,7 @@ def create_app(
                     source_url=f"{pdf_url}#page={page_number}",
                     text=chunk.text,
                     kind=chunk.kind,
+                    location_url=location_url,
                 )
             )
 
