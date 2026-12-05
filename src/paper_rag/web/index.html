@@ -697,7 +697,9 @@
     }
     const link = element("a");
     link.href = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/markdown;charset=utf-8" }));
-    link.download = `paperpilot-${date.toISOString().slice(0, 10)}.md`;
+    const day = [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+      .map((part) => String(part).padStart(2, "0")).join("-");
+    link.download = `paperpilot-${day}.md`;
     document.body.append(link);
     link.click();
     link.remove();

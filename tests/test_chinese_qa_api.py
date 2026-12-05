@@ -830,6 +830,43 @@ def test_ask_scopes_a_chinese_question_to_the_only_explicit_title(workspace):
     encode_query.assert_called_once_with("number of study participants")
 
 
+def test_named_comparison_searches_for_shared_evidence_in_both_papers(workspace):
+    client, _, complete = workspace
+    title = "Non-Euclidean Portal Reset"
+    first, _ = upload_pdf(client, title, FIRST_EVIDENCE)
+    second, _ = upload_pdf(client, "Multi-user Reset Controller", SECOND_EVIDENCE)
+    complete.side_effect = [
+        model_response(query="study participants count"),
+        model_response(
+            claims=[
+                {
+                    "text": "第一篇有 28 名参与者。",
+                    "citations": [{"evidence_id": "E1", "quote": "28 participants"}],
+                },
+                {
+                    "text": "MRC 有 16 名参与者。",
+                    "citations": [{"evidence_id": "E2", "quote": "16 participants"}],
+                },
+            ]
+        ),
+    ]
+    question = f"《{title}》与 MRC 的参与者人数是多少？请给出原文引用。"
+
+    response = client.post(
+        "/ask", json={"question": question, "paper_ids": [first, second]}
+    )
+
+    assert response.status_code == 200, response.text
+    assert {cite["paper_id"] for cite in response.json()["citations"]} == {
+        first,
+        second,
+    }
+    retrieval_input = complete.call_args_list[0].kwargs["messages"][1]["content"]
+    assert "参与者人数" in retrieval_input
+    assert title not in retrieval_input and "MRC" not in retrieval_input
+    assert question in complete.call_args_list[1].kwargs["messages"][1]["content"]
+
+
 def test_reading_history_is_opt_in_searchable_and_restored(
     workspace, tmp_path, monkeypatch
 ):

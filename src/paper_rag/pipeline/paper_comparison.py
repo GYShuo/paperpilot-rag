@@ -20,6 +20,7 @@ from paper_rag.generation.prompt_builder import (
     requests_table_evidence,
 )
 from paper_rag.generation.query_translation import english_retrieval_query
+from paper_rag.pipeline.question_scope import comparison_search_question
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.retrieval.paper_retriever import PaperRetriever
 from paper_rag.retrieval.windowed_dense_retriever import WindowedDenseRetriever
@@ -53,7 +54,8 @@ def compare_papers(
     if budget.max_completion_tokens != llm_client.config.max_completion_tokens:
         raise ValueError("Context budget and LLM completion token limits must match.")
 
-    query = english_retrieval_query(question, llm_client, comparison=True)
+    search_question = comparison_search_question(question, list(paper_titles.values()))
+    query = english_retrieval_query(search_question, llm_client, comparison=True)
     paper_retriever = PaperRetriever(
         chunks=retriever.chunks,
         windows=retriever.windows,

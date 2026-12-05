@@ -19,11 +19,15 @@ _VIEWS = (
 )
 
 
-def _photograph(sheet, view):
-    inverse = np.linalg.inv(view)
+def _photograph(sheet, view, scale=1):
+    inverse = (
+        np.diag([scale, scale, 1])
+        @ np.linalg.inv(view)
+        @ np.diag([1 / scale, 1 / scale, 1])
+    )
     coefficients = (inverse / inverse[2, 2]).flatten()[:8]
     return sheet.transform(
-        _PHOTO_SIZE,
+        tuple(edge * scale for edge in _PHOTO_SIZE),
         Image.Transform.PERSPECTIVE,
         coefficients,
         resample=Image.Resampling.BICUBIC,
@@ -133,8 +137,14 @@ def test_reads_phone_photo_table_and_highlights_its_original_row(
         ):
             for x, value in zip((52, 182, 312), cells, strict=True):
                 page.insert_text((x, y), value, fontsize=16)
-        raster = page.get_pixmap(colorspace=pymupdf.csGRAY)
-    photo = _photograph(Image.frombytes("L", _SHEET_SIZE, raster.samples), view)
+        # Render a readable camera input so this checks row and coordinate
+        # recovery across OCR builds, including those with different resampling.
+        scale = 2
+        raster = page.get_pixmap(
+            matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY
+        )
+    sheet = Image.frombytes("L", (raster.width, raster.height), raster.samples)
+    photo = _photograph(sheet, view, scale)
     png = BytesIO()
     photo.save(png, format="PNG")
     path = tmp_path / "table-photo.pdf"
@@ -149,7 +159,7 @@ def test_reads_phone_photo_table_and_highlights_its_original_row(
     assert [row.text for row in rows] == [
         "Table 2: Claim labels\nFold: Dev | REFUTES: 124.75 | Total: 300",
         "Table 2: Claim labels\nFold: Test | REFUTES: 65.31 | Total: 198",
-    ], readings
+    ], f"OCR readings: {readings!r}"
     first, second = (row.table_row_region for row in rows)
     assert first and first.quad and second and second.quad
 

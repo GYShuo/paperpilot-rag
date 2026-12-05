@@ -15,21 +15,21 @@ _TITLE_INITIALS = re.compile(
 _APOSTROPHES = str.maketrans("‘’", "''")
 
 
-def _mentions_other_title_initials(question: str, titles: list[str]) -> bool:
-    references = [
-        (match.group(1) or match.group()).lower()
-        for match in _TITLE_INITIALS.finditer(question)
+def _title_initials(titles: list[str]) -> list[str]:
+    # Include both treatments of hyphenated title words.
+    return [
+        "".join(word[0] for word in re.findall(pattern, title.lower()))
+        for title in titles
+        for pattern in (r"[A-Za-z0-9]+", r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
     ]
-    if not references:
-        return False
-    for title in titles:
-        # Accept either treatment of a hyphenated title word when deciding
-        # if a short name could refer to another selected paper.
-        for pattern in (r"[A-Za-z0-9]+", r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"):
-            initials = "".join(word[0] for word in re.findall(pattern, title.lower()))
-            if any(reference in initials for reference in references):
-                return True
-    return False
+
+
+def _title_pattern(title: str) -> str | None:
+    words = title.translate(_APOSTROPHES).split()
+    if len(words) < 3:
+        return None
+    content = r"\s+".join(map(re.escape, words))
+    return rf"(?<![A-Za-z0-9_]){content}(?![A-Za-z0-9_])"
 
 
 def exact_title_focus(
@@ -39,14 +39,11 @@ def exact_title_focus(
     normalized = question.translate(_APOSTROPHES)
     matches = []
     for paper_id, title in paper_titles.items():
-        words = title.translate(_APOSTROPHES).split()
-        if len(words) < 3:
-            continue
-        pattern = r"(?<![A-Za-z0-9_])" + r"\s+".join(map(re.escape, words))
-        pattern += r"(?![A-Za-z0-9_])"
         # Chinese syntax commonly places the title in book-title brackets, or
         # immediately beside a Han character without spaces.
-        if match := re.search(pattern, normalized, re.IGNORECASE):
+        if (pattern := _title_pattern(title)) and (
+            match := re.search(pattern, normalized, re.IGNORECASE)
+        ):
             matches.append((paper_id, match))
     if len(matches) != 1:
         return None
@@ -62,9 +59,43 @@ def exact_title_focus(
     retrieval_query = " ".join(f"{before} {after}".split())
     if not any(character.isalnum() for character in retrieval_query):
         return None
-    other_titles = [title for key, title in paper_titles.items() if key != paper_id]
-    if _OTHER_SOURCES.search(retrieval_query) or _mentions_other_title_initials(
-        retrieval_query, other_titles
+    other_initials = _title_initials(
+        [title for key, title in paper_titles.items() if key != paper_id]
+    )
+    if _OTHER_SOURCES.search(retrieval_query) or any(
+        (match.group(1) or match.group()).lower() in initials
+        for match in _TITLE_INITIALS.finditer(retrieval_query)
+        for initials in other_initials
     ):
         return None
     return paper_id, retrieval_query
+
+
+def comparison_search_question(question: str, titles: list[str]) -> str:
+    """Search within each selected paper for the shared subject of the question."""
+    normalized = question.translate(_APOSTROPHES)
+    search_text = normalized
+    for title in sorted(titles, key=len, reverse=True):
+        if pattern := _title_pattern(title):
+            search_text = re.sub(pattern, "", search_text, flags=re.IGNORECASE)
+    if search_text == normalized:
+        return question
+
+    initials = _title_initials(titles)
+
+    def omit_joined_paper(match: re.Match) -> str:
+        alias = match.group(1)
+        # Leave terms such as MRC 算法 in the retrieval query.
+        grammar = search_text[match.end() :].lstrip()
+        if (
+            alias
+            and grammar.startswith("的")
+            and any(alias.lower() in title for title in initials)
+        ):
+            return ""
+        return match.group()
+
+    search_text = _TITLE_INITIALS.sub(omit_joined_paper, search_text)
+    search_text = re.sub(r'《\s*》|“\s*”|"\s*"', "", search_text)
+    search_text = search_text.strip().removeprefix("的").strip()
+    return search_text if any(char.isalnum() for char in search_text) else question

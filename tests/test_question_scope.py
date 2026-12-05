@@ -1,6 +1,9 @@
 import pytest
 
-from paper_rag.pipeline.question_scope import exact_title_focus
+from paper_rag.pipeline.question_scope import (
+    comparison_search_question,
+    exact_title_focus,
+)
 
 TITLE = "Can't Nobody Stop Me! Non-Euclidean Portal Reset"
 OTHER = "Multi-user Reset Controller"
@@ -44,3 +47,12 @@ def test_duplicate_titles_are_not_resolved_to_one_version():
         )
         is None
     )
+
+
+def test_comparison_query_preserves_method_names_adjacent_to_the_title():
+    query = comparison_search_question(
+        f"《{TITLE}》的 APF 与 MRC 算法有哪些差异？", [TITLE, OTHER]
+    )
+
+    assert "APF 与 MRC 算法" in query
+    assert TITLE not in query
