@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from paper_rag.generation.answer_parser import (
@@ -268,3 +270,30 @@ def test_uses_the_cited_paragraph_if_short_quote_omits_the_number():
     )
     assert result.claims[0].citations[0].quote == source
     assert not result.claims[0].citations[0].precise
+
+
+@pytest.mark.parametrize(
+    ("claim", "supported"),
+    [
+        ("表4报告的开发集数量是112。", True),
+        ("开发集数量是4。", False),
+        ("开发集数量是2025。", False),
+    ],
+)
+def test_table_number_and_column_label_cannot_support_a_cell_value(claim, supported):
+    row = "Table 4: Results.\nSplit: Dev | 2025: 112"
+    ranking = make_ranked(1, row)
+    table = replace(ranking, chunk=ranking.chunk.model_copy(update={"kind": "table"}))
+    context = pack_context([table], count_words, ContextBudget())
+    payload = {
+        "claims": [
+            {"text": claim, "citations": [{"evidence_id": "E1", "quote": "112"}]}
+        ]
+    }
+
+    if supported:
+        result = parse_claims(payload, context)
+        assert result.claims[0].citations[0].quote == row
+    else:
+        with pytest.raises(NumericEvidenceError):
+            parse_claims(payload, context)

@@ -1,18 +1,70 @@
+import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import perf_counter
 
 from paper_rag.generation.answer_parser import (
+    AnswerValidationError,
     ValidatedAnswer,
+    numeric_values,
     parse_answer,
     parse_claims,
 )
 from paper_rag.generation.context_packer import ContextBudget, prioritize_lexical_match
-from paper_rag.generation.llm_client import GenerationResult, LLMClient
+from paper_rag.generation.llm_client import (
+    GenerationResult,
+    LLMClient,
+    LLMGenerationError,
+)
 from paper_rag.generation.prompt_builder import PreparedPrompt, prepare_prompt
-from paper_rag.generation.query_translation import english_retrieval_query
+from paper_rag.generation.query_translation import contains_han, english_retrieval_query
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.retrieval.paper_retriever import PaperRetriever, RetrievalMode
+
+
+def _translate_answer(
+    question: str, answer: ValidatedAnswer, client: LLMClient
+) -> ValidatedAnswer:
+    originals = [claim.text for claim in answer.claims] or [answer.answer]
+    try:
+        result = client.generate_json(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "把 answers 里的每一项改写成简体中文陈述句。"
+                        "question 只用于理解上下文。保留原意、数字和单位。"
+                        '按原顺序返回 JSON，例如 {"translations":["翻译后的陈述句"]}。'
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {"question": question, "answers": originals}, ensure_ascii=False
+                    ),
+                },
+            ]
+        )
+        translated = result.data.get("translations")
+        if not isinstance(translated, list) or len(translated) != len(originals):
+            return answer
+        if any(
+            not isinstance(text, str)
+            or not contains_han(text)
+            or numeric_values(text) != numeric_values(original)
+            for original, text in zip(originals, translated, strict=True)
+        ):
+            return answer
+    except (LLMGenerationError, AnswerValidationError):
+        return answer
+
+    claims = tuple(
+        replace(claim, text=text.strip())
+        for claim, text in zip(answer.claims, translated)
+    )
+    return replace(
+        answer, answer="\n".join(text.strip() for text in translated), claims=claims
+    )
 
 
 @dataclass(frozen=True)
@@ -129,6 +181,15 @@ class RAGPipeline:
             generation.data,
             prepared.packed_context,
         )
+
+        if (
+            cited_claims
+            and self.llm_client.config.api_mode == "mlx"
+            and answer.answerable
+            and contains_han(question)
+            and not contains_han(answer.answer)
+        ):
+            answer = _translate_answer(question, answer, self.llm_client)
 
         return RAGResult(
             paper_id=paper_id,

@@ -54,6 +54,41 @@ def test_reads_simple_two_column_page_in_column_order(tmp_path: Path) -> None:
     ]
 
 
+def test_table_rows_keep_column_labels_and_exact_values_through_chunking(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "rows.pdf"
+    with pymupdf.open() as document:
+        document.new_page().insert_text((72, 72), "Abstract.")
+        page = document.new_page()
+        for y in (100, 125, 175, 200):
+            page.draw_line((65, y), (390, y))
+        for x in (65, 170, 285, 390):
+            page.draw_line((x, 100), (x, 200))
+        rows = [
+            (118, ("Fold", "SUPPORTS", "All")),
+            (143, ("Train", "332", "809")),
+            (165, ("Dev", "124", "300")),
+            (192, ("All", "556", "1,409")),
+        ]
+        for y, cells in rows:
+            for x, value in zip((75, 180, 295), cells, strict=True):
+                page.insert_text((x, y), value)
+        page.insert_text((65, 224), "Table 2: Claim labels.")
+        document.save(path)
+
+    paper = parse_paper_pdf(path)
+    chunks = chunk_paper_by_sentence(paper, token_counter=WordCounter(), max_tokens=20)
+    table_rows = [chunk for chunk in chunks if chunk.kind == "table"]
+
+    assert [row.section_index for row in table_rows] == [1, 1, 1]
+    assert [row.text for row in table_rows] == [
+        "Table 2: Claim labels.\nFold: Train | SUPPORTS: 332 | All: 809",
+        "Table 2: Claim labels.\nFold: Dev | SUPPORTS: 124 | All: 300",
+        "Table 2: Claim labels.\nFold: All | SUPPORTS: 556 | All: 1,409",
+    ]
+
+
 def test_uses_filename_fallback_and_content_based_id(tmp_path: Path) -> None:
     path = tmp_path / "original.pdf"
     with pymupdf.open() as document:

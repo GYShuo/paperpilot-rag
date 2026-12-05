@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -6,6 +8,7 @@ class PaperParagraph(BaseModel):
 
     paragraph_index: int
     text: str
+    kind: Literal["text", "table"] = "text"
 
 
 class PaperSection(BaseModel):
@@ -121,6 +124,7 @@ class SentenceTokenChunk(BaseModel):
 
     token_count: int
     sentence_count: int
+    kind: Literal["text", "table"] = "text"
 
     # True when this chunk contains one sentence exceeding
     # the normal token budget.

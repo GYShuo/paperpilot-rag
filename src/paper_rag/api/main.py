@@ -113,6 +113,7 @@ class CitationResponse(BaseModel):
     page_number: int
     source_url: str
     text: str
+    kind: Literal["text", "table"] = "text"
 
 
 class ClaimCitationResponse(BaseModel):
@@ -473,6 +474,7 @@ def create_app(
                     page_number=page_number,
                     source_url=f"{pdf_url}#page={page_number}",
                     text=chunk.text,
+                    kind=chunk.kind,
                 )
             )
 

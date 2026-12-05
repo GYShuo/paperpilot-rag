@@ -126,6 +126,7 @@
   .claim-source { display: flex; align-items: baseline; gap: 6px; overflow-wrap: anywhere; }
   .claim-source .reference { flex: none; }
   .claim-quote { margin: 3px 0 0; }
+  .table-row { white-space: pre-line; }
   .source-list { display: grid; gap: 7px; margin-top: 12px; }
   .source { padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; }
   .source summary { cursor: pointer; font-size: 13px; overflow-wrap: anywhere; }
@@ -550,16 +551,18 @@
       const id = citation.evidence_id || `E${index + 1}`;
       const page = citation.page_number || String(citation.page || "").match(/\d+/)?.[0];
       const title = citation.paper_title || "引用论文";
-      const label = page ? `${title} · 第 ${page} 页` : title;
+      const isTable = citation.kind === "table";
+      const location = page ? `${title} · 第 ${page} 页` : title;
+      const label = isTable ? `${location} · 表格行` : location;
       details.append(
         element("summary", `[${id}] ${label}`),
-        element("p", citation.text || ""),
+        element("p", citation.text || "", isTable ? "table-row" : ""),
       );
       if (citation.paper_id) {
         const pdfLabel = page ? `打开 PDF 第 ${page} 页 ↗` : "打开 PDF ↗";
         details.append(paperPdfLink(citation.paper_id, pdfLabel, page));
       }
-      references.set(id, { details, label, page, paperId: citation.paper_id });
+      references.set(id, { details, label, page, paperId: citation.paper_id, isTable });
       list.append(details);
     }
     item.append(list);
@@ -583,7 +586,7 @@
           } else if (source) {
             caption.append(element("span", source.label));
           }
-          const excerpt = element("blockquote", "", "claim-quote");
+          const excerpt = element("blockquote", "", source?.isTable ? "claim-quote table-row" : "claim-quote");
           if (precise === false) {
             const details = element("details");
             details.append(element("summary", "查看原文段落"), element("p", quote));

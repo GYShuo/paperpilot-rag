@@ -190,7 +190,7 @@ def chunk_paper_by_sentence(
         chunk_index = 0
 
         for paragraph in section.paragraphs:
-            if not paragraph.text.strip():
+            if paragraph.kind == "table" or not paragraph.text.strip():
                 continue
 
             sentences = split_paragraph_into_sentences(
@@ -308,5 +308,36 @@ def chunk_paper_by_sentence(
                     oversize_sentence=current_oversize,
                 )
             )
+            chunk_index += 1
+
+        # Table rows keep their captions and column labels together.
+        for paragraph in section.paragraphs:
+            if paragraph.kind != "table" or not paragraph.text.strip():
+                continue
+            length = len(paragraph.text)
+            token_count = token_counter.count(paragraph.text)
+            if token_count < 0:
+                raise ValueError("Token count cannot be negative.")
+            chunk = _create_chunk(
+                paper=paper,
+                section_index=section_index,
+                section_name=section_name,
+                chunk_index=chunk_index,
+                text=paragraph.text,
+                spans=[
+                    ChunkSpan(
+                        paragraph_index=paragraph.paragraph_index,
+                        start_char=0,
+                        end_char=length,
+                        chunk_start=0,
+                        chunk_end=length,
+                    )
+                ],
+                token_count=token_count,
+                sentence_count=1,
+                oversize_sentence=token_count > max_tokens,
+            )
+            chunks.append(chunk.model_copy(update={"kind": "table"}))
+            chunk_index += 1
 
     return chunks

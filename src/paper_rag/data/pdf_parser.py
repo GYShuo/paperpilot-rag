@@ -6,6 +6,7 @@ from pathlib import Path
 import pymupdf
 
 from paper_rag.data.normalizer import clean_text
+from paper_rag.data.pdf_tables import extract_table_rows
 from paper_rag.schemas import PaperDocument, PaperParagraph, PaperSection
 
 
@@ -95,10 +96,15 @@ def _page_paragraphs(page: pymupdf.Page) -> list[PaperParagraph]:
         for block in _order_blocks(blocks, midpoint)
         if any(char.isalnum() for char in block.text)
     ]
-    return [
+    paragraphs = [
         PaperParagraph(paragraph_index=index, text=block.text)
         for index, block in enumerate(ordered)
     ]
+    paragraphs.extend(
+        PaperParagraph(paragraph_index=index, text=row, kind="table")
+        for index, row in enumerate(extract_table_rows(page), start=len(paragraphs))
+    )
+    return paragraphs
 
 
 def parse_paper_pdf(

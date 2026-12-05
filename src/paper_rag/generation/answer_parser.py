@@ -26,6 +26,9 @@ _NUMBER = re.compile(
     r"(?P<dollar_suffix>[ \t]*(?:美元|USD\b|(?:U\.?S\.?[ \t]+)?dollars?\b))?",
     re.IGNORECASE,
 )
+_TABLE_REFERENCE = re.compile(
+    r"(?:\btable\s+|表(?:格)?\s*)\d+[A-Za-z]?(?![\d.])", re.IGNORECASE
+)
 
 
 def numeric_values(text: str) -> set[tuple[Decimal, str]]:
@@ -45,6 +48,17 @@ def numeric_values(text: str) -> set[tuple[Decimal, str]]:
             ) from None
         values.add((value, suffix))
     return values
+
+
+def _source_numeric_values(
+    block: EvidenceBlock, excerpt: str
+) -> set[tuple[Decimal, str]]:
+    if block.chunk.kind == "table":
+        row = block.chunk.text.splitlines()[-1]
+        return numeric_values(
+            "\n".join(field.partition(": ")[2] for field in row.split(" | ")[1:])
+        )
+    return numeric_values(excerpt)
 
 
 class AnswerPayload(BaseModel):
@@ -164,9 +178,14 @@ def parse_claims(
     """Build the public answer from claims with verified source excerpts."""
     if "claims" not in data:
         result = parse_answer(data, packed_context)
-        required = numeric_values(result.answer)
-        sources = "\n".join(citation.chunk.text for citation in result.citations)
-        if required and required - numeric_values(sources):
+        required = numeric_values(_TABLE_REFERENCE.sub("", result.answer))
+        sources = set().union(
+            *(
+                _source_numeric_values(citation, citation.chunk.text)
+                for citation in result.citations
+            )
+        )
+        if required - sources:
             raise NumericEvidenceError("Answer number missing from its cited evidence.")
         return result
     try:
@@ -191,6 +210,11 @@ def parse_claims(
                 raise AnswerValidationError(f"Unknown evidence ID: {evidence_id!r}")
             if evidence_id in claim_ids:
                 raise AnswerValidationError("A claim repeated an evidence ID.")
+            claim_ids.add(evidence_id)
+            used[evidence_id] = block
+            if block.chunk.kind == "table":
+                excerpts.append(CitedExcerpt(block, block.chunk.text, precise=True))
+                continue
             source = " ".join(block.chunk.text.split())
             quote = (
                 ""
@@ -198,18 +222,18 @@ def parse_claims(
                 else " ".join((citation.quote or "").split())
             )
             precise = bool(quote) and quote in source
-            claim_ids.add(evidence_id)
-            used[evidence_id] = block
             excerpts.append(CitedExcerpt(block, quote if precise else source, precise))
 
-        missing = numeric_values(claim.text)
+        missing = numeric_values(_TABLE_REFERENCE.sub("", claim.text))
         for excerpt in excerpts:
             if not missing:
                 break
-            missing -= numeric_values(excerpt.quote)
+            missing -= _source_numeric_values(excerpt.evidence, excerpt.quote)
         for index, excerpt in enumerate(excerpts):
             if not missing:
                 break
+            if excerpt.evidence.chunk.kind == "table":
+                continue
             source = " ".join(excerpt.evidence.chunk.text.split())
             found = missing & numeric_values(source)
             if found:

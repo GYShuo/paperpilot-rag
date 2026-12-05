@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from paper_rag.generation.context_packer import ContextBudget
@@ -59,6 +61,31 @@ def test_messages_and_citation_mapping():
     assert result.packed_context.citation_map["E2"].chunk == ranked[1].chunk
 
     assert result.estimated_total_tokens <= result.request_token_limit
+
+
+def test_context_prefers_structured_rows_from_the_table_named_in_the_question():
+    plain = make_ranked(1, "Table 2. Dev 112 64.")
+    other_table = make_ranked(2, "Table 20: Other.\nFold: Dev | REFUTES: 200")
+    asked_table = make_ranked(3, "Table 2: Results.\nFold: Dev | REFUTES: 64")
+    ranked = [
+        plain,
+        replace(
+            other_table, chunk=other_table.chunk.model_copy(update={"kind": "table"})
+        ),
+        replace(
+            asked_table, chunk=asked_table.chunk.model_copy(update={"kind": "table"})
+        ),
+    ]
+    result = prepare_prompt(
+        "表 2(a) 的 Dev 行 REFUTES 列是多少？",
+        ranked,
+        count_words,
+        ContextBudget(),
+        cited_claims=True,
+    )
+
+    assert result.packed_context.citation_map["E1"].chunk == ranked[2].chunk
+    assert result.packed_context.citation_map["E2"].chunk == plain.chunk
 
 
 def test_empty_retrieval():

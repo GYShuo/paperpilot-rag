@@ -62,6 +62,8 @@ class EvidenceBlock:
         label = f"Section: {self.chunk.section_name}"
         if self.paper_title is not None:
             label = f"Paper: {self.paper_title} | {label}"
+        if self.chunk.kind == "table":
+            label += " | Table row (column: value)"
         return f"[{self.evidence_id}] {label}\n{self.chunk.text}"
 
 

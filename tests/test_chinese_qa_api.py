@@ -105,6 +105,90 @@ def model_response(**payload):
     )
 
 
+def test_table_citation_returns_the_indexed_row_and_pdf_page(workspace):
+    client, _, complete = workspace
+    with pymupdf.open() as document:
+        document.new_page().insert_text((72, 72), "Abstract.")
+        page = document.new_page()
+        for y in (100, 125, 150, 175):
+            page.draw_line((65, y), (300, y))
+        for x in (65, 170, 300):
+            page.draw_line((x, 100), (x, 175))
+        for y, left, right in (
+            (118, "Fold", "NOINFO"),
+            (142, "Dev", "112"),
+            (166, "Test", "100"),
+        ):
+            page.insert_text((75, y), left)
+            page.insert_text((180, y), right)
+        page.insert_text((65, 194), "Table 2: Claim labels.")
+        pdf = document.tobytes()
+
+    uploaded = client.post("/papers", files={"file": ("rows.pdf", pdf)})
+    assert uploaded.status_code == 201, uploaded.text
+    paper_id = uploaded.json()["paper"]["paper_id"]
+    row = "Table 2: Claim labels.\nFold: Dev | NOINFO: 112"
+
+    def answer(**kwargs):
+        prompt = kwargs["messages"][1]["content"]
+        match = re.search(r"(?m)^\[(E\d+)\][^\n]+\n" + re.escape(row), prompt)
+        assert match is not None
+        return model_response(
+            claims=[
+                {
+                    "text": "The development set has 112 NOINFO claims.",
+                    "citations": [{"evidence_id": match[1], "quote": "112"}],
+                }
+            ]
+        )
+
+    complete.side_effect = answer
+    response = client.post(
+        "/ask",
+        json={
+            "question": "What is the development set's NOINFO count?",
+            "paper_ids": [paper_id],
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    (citation,) = result["citations"]
+    assert citation["kind"] == "table"
+    assert citation["text"] == row
+    assert citation["source_url"] == f"http://testserver/papers/{paper_id}/pdf#page=2"
+    assert result["claims"][0]["citations"][0]["quote"] == row
+
+
+@pytest.mark.parametrize(
+    ("translation", "expected"),
+    [
+        ("实验共有 28 名参与者。", "实验共有 28 名参与者。"),
+        ("实验共有 29 名参与者。", "28 participants"),
+    ],
+)
+def test_local_model_translates_a_supported_english_answer_to_a_chinese_question(
+    workspace, monkeypatch, translation, expected
+):
+    client, _, complete = workspace
+    config = api.LLMConfig().model_copy(update={"api_mode": "mlx"})
+    monkeypatch.setattr(api, "LLMConfig", lambda: config)
+    paper_id, _ = upload_pdf(client, "Paper", FIRST_EVIDENCE)
+    references = [{"evidence_id": "E1", "quote": "28 participants"}]
+    complete.side_effect = [
+        model_response(query=ENGLISH_QUERY),
+        model_response(claims=[{"text": "28 participants", "citations": references}]),
+        model_response(translations=[translation]),
+    ]
+
+    response = client.post(
+        "/ask", json={"question": CHINESE_QUESTION, "paper_ids": [paper_id]}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["answer"] == expected
+    assert response.json()["claims"][0]["citations"][0]["quote"] == "28 participants"
+
+
 @pytest.mark.parametrize(
     ("question", "claims", "evidence"),
     [

@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "papers": {
+    "mrc": {
+      "filename": "MARR_arxiv.pdf",
+      "paper_id": "pdf-ca67c419d69642cd12b80c2cb02e3fa98b2835317ed227b3fe6413c43231114b"
+    },
+    "scifact": {
+      "filename": "SciFact.pdf",
+      "paper_id": "pdf-e51a1fab569f2dcb00f7806fe95094e25a34c027140709725d3d05b7a0af9ac7"
+    }
+  },
+  "cases": [
+    {
+      "id": "scifact-dev-noinfo",
+      "category": "single",
+      "papers": ["scifact"],
+      "question": "SciFact 论文表 2(a) 的 Dev 行，NOINFO 一列有多少条？请给出该单元格的数字。",
+      "reference_answer": "Dev 行的 NOINFO 列有 112 条。",
+      "answer_patterns": ["(?<!\\d)112(?!\\d)", "NOINFO|无信息|信息不足"],
+      "evidence": [{"paper": "scifact", "page": 5, "quote": "Fold: Dev | SUPPORTS: 124 | NOINFO: 112 | REFUTES: 64"}]
+    },
+    {
+      "id": "scifact-dev-refutes",
+      "category": "single",
+      "papers": ["scifact"],
+      "question": "SciFact 论文表 2(a) 的 Dev 行，REFUTES 一列有多少条？请用一句中文回答，并写明对应的列名。",
+      "reference_answer": "Dev 行的 REFUTES 列有 64 条。",
+      "answer_patterns": ["(?<!\\d)64(?!\\d)", "REFUTES|反驳"],
+      "evidence": [{"paper": "scifact", "page": 5, "quote": "Fold: Dev | SUPPORTS: 124 | NOINFO: 112 | REFUTES: 64"}]
+    },
+    {
+      "id": "scifact-blood-count",
+      "category": "single",
+      "papers": ["scifact"],
+      "question": "SciFact 论文表 8 中，期刊 Blood 对应的 Count 是多少？",
+      "reference_answer": "Blood 期刊对应的 Count 是 8。",
+      "answer_patterns": ["(?<!\\d)8(?!\\d)", "Blood"],
+      "evidence": [{"paper": "scifact", "page": 14, "quote": "Journal: Blood | Count: 8"}]
+    },
+    {
+      "id": "mrc-learning-rate",
+      "category": "single",
+      "papers": ["mrc"],
+      "question": "MRC 论文表 1 的学习率是多少？请给出表里的精确数值。",
+      "reference_answer": "表 1 的学习率是 0.001。",
+      "answer_patterns": ["(?<![\\d.])0\\.001(?!\\d)"],
+      "evidence": [{"paper": "mrc", "page": 4, "quote": "Hyperparameters: learning rate | Value: 0.001"}]
+    }
+  ]
+}

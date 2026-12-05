@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
@@ -88,6 +89,21 @@ PER_PAPER_CLAIMS = (
     "Cite only evidence from that paper for its result."
 )
 
+_TABLE_NUMBER = re.compile(
+    r"(?:\btable\s+|表(?:格)?\s*)(\d+[A-Za-z]?)(?![A-Za-z0-9])", re.IGNORECASE
+)
+_TABLE_LOOKUP = (
+    "\nFor a requested table value, match both the row label and column heading. "
+    "When a Table row block supplies the requested cell, cite that block."
+)
+
+
+def _matches_table(result: RankedChunkLike, number: str) -> bool:
+    if result.chunk.kind != "table":
+        return False
+    caption = _TABLE_NUMBER.match(result.chunk.text)
+    return caption is not None and caption[1].casefold() == number
+
 
 @dataclass(frozen=True)
 class PreparedPrompt:
@@ -150,6 +166,22 @@ def prepare_prompt(
         system_prompt += COMPARISON_INSTRUCTIONS
         if cited_claims:
             system_prompt += PER_PAPER_CLAIMS
+    elif cited_claims and (table := _TABLE_NUMBER.search(question)):
+        named_table = table[1].casefold()
+        matching = [
+            result for result in ranked_results if _matches_table(result, named_table)
+        ]
+        if matching:
+            other = [
+                result
+                for result in ranked_results
+                if not _matches_table(result, named_table)
+            ]
+            ranked_results = [
+                replace(result, rank=rank)
+                for rank, result in enumerate([*matching, *other], start=1)
+            ]
+            system_prompt += _TABLE_LOOKUP
 
     fixed_tokens = count_tokens(system_prompt) + message_overhead_tokens
 
