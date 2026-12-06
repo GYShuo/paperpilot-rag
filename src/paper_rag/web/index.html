@@ -203,6 +203,14 @@
   .topic-detail { display: grid; gap: 24px; }
   #topic-edit textarea { min-height: 108px; }
   #topic-rename { display: grid; gap: 5px; }
+  .topic-evidence-preview { padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; }
+  .topic-evidence-preview > summary, .topic-evidence-item > summary {
+    cursor: pointer; color: var(--green); overflow-wrap: anywhere;
+  }
+  .topic-summary-preview { margin: 9px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .topic-evidence-item { padding: 5px 0; font-size: 13px; }
+  .topic-evidence-item .bookmark-item { padding: 5px 0; border-bottom: 0; }
+  .topic-cite { margin-left: auto; }
   .topic-detail [type="text"] { max-width: 540px; }
   .topic-membership { display: grid; gap: 9px; }
   .topic-membership h4, .topic-paper h5 { margin: 0; font-weight: 650; }
@@ -373,6 +381,7 @@
             <textarea id="topic-text" rows="3" maxlength="20000" placeholder="记下几篇论文的共同点、分歧和待核查问题…"></textarea>
             <footer>
               <button id="topic-save" class="button" type="submit" disabled>保存专题</button>
+              <button id="find-topic-evidence" class="link-button" type="button" hidden>从收藏插入证据</button>
               <p id="topic-edit-message" class="feedback" role="status"></p>
             </footer>
             <details id="topic-version" class="note-version" hidden>
@@ -380,6 +389,11 @@
               <p id="other-topic"></p>
             </details>
           </form>
+          <details id="topic-evidence-preview" class="topic-evidence-preview" hidden>
+            <summary>预览带引文的小结</summary>
+            <p id="topic-summary-preview" class="topic-summary-preview"></p>
+            <div id="topic-summary-evidence" aria-label="小结证据"></div>
+          </details>
           <section class="topic-membership" aria-labelledby="topic-papers-title">
             <h4 id="topic-papers-title" tabindex="-1">专题论文</h4>
             <div class="source-actions topic-paper-actions">
@@ -1152,6 +1166,7 @@
   }
 
   function applyTopicVersion(editor, topic) {
+    for (const source of topic.evidence || []) editor.evidence.set(source.number, source);
     if (!editor.saved || sameTopicContent(editor, editor.saved)) {
       editor.title = topic.title;
       editor.text = topic.text;
@@ -1180,6 +1195,50 @@
     const review = editor.review;
     get("topic-version").hidden = !review;
     get("other-topic").textContent = review ? `${review.title}\n\n${review.text || "暂无小结。"}` : "";
+    renderTopicEvidence(editor);
+  }
+
+  function renderTopicEvidence(editor) {
+    const preview = get("topic-evidence-preview");
+    const matches = [...editor.text.matchAll(/〔证据 ([1-9][0-9]{0,11})〕/g)];
+    preview.hidden = !matches.length;
+    if (preview.hidden || !preview.open) return;
+    const text = get("topic-summary-preview");
+    const sources = get("topic-summary-evidence");
+    const expanded = new Set([...sources.querySelectorAll(".topic-evidence-item[open]")]
+      .map((source) => source.dataset.number));
+    text.replaceChildren();
+    sources.replaceChildren();
+    const cited = new Map();
+    let offset = 0;
+    for (const match of matches) {
+      text.append(editor.text.slice(offset, match.index));
+      offset = match.index + match[0].length;
+      const number = Number(match[1]);
+      const source = editor.evidence.get(number);
+      if (!source) {
+        const unresolved = element("span", match[0], "feedback");
+        unresolved.title = "此专题里没有对应的收藏证据";
+        text.append(unresolved);
+        continue;
+      }
+      const { citation } = source;
+      const link = paperPdfLink(citation.paper_id, match[0], citation.page_number, citation.location_url);
+      link.title = `${citation.paper_title} · 第 ${citation.page_number} 页`;
+      text.append(link);
+      cited.set(number, source);
+    }
+    text.append(editor.text.slice(offset));
+    for (const [number, source] of cited) {
+      const detail = element("details", "", "topic-evidence-item");
+      detail.dataset.number = String(number);
+      detail.open = expanded.has(String(number));
+      detail.append(
+        element("summary", `证据 ${number} · 第 ${source.citation.page_number} 页 · ${source.citation.paper_title}`),
+        bookmarkItem(source),
+      );
+      sources.append(detail);
+    }
   }
 
   function showTopicRename(open) {
@@ -1204,7 +1263,9 @@
     try {
       const topic = created || await request(session.url);
       if (topicSession !== session) return;
-      session.editor = topicEditors.get(id) || { saved: null, notice: "", review: null, saving: false };
+      session.editor = topicEditors.get(id) || {
+        saved: null, notice: "", review: null, saving: false, evidence: new Map(),
+      };
       topicEditors.set(id, session.editor);
       if (!session.editor.saved || topic.version >= session.editor.saved.version) {
         applyTopicVersion(session.editor, topic);
@@ -1216,6 +1277,7 @@
       get("rename-topic").hidden = false;
       showTopicRename(session.editor.title.trim() !== session.editor.saved.title);
       get("topic-version").open = false;
+      get("topic-evidence-preview").open = false;
       get("topic-picker").open = false;
       get("topic-paper-filter").value = "";
       get("topic-paper-message").textContent = "";
@@ -1257,6 +1319,48 @@
     }
   }
 
+  function topicBookmarkItem(session, bookmark) {
+    const item = bookmarkItem(bookmark);
+    const insert = element("button", "引用到小结", "link-button topic-cite");
+    insert.type = "button";
+    const status = element("p", "", "feedback error");
+    status.setAttribute("role", "status");
+    insert.addEventListener("click", async () => {
+      insert.disabled = true;
+      status.textContent = "";
+      try {
+        const source = await request(`${session.url}/evidence/${bookmark.id}`, { method: "POST" });
+        const editor = session.editor;
+        editor.evidence.set(source.number, source);
+        if (topicSession !== session || readingPanel !== "topics") return;
+        const field = get("topic-text");
+        const at = field.selectionEnd;
+        const marker = `〔证据 ${source.number}〕`;
+        const adjacent = field.value.slice(Math.max(0, at - marker.length), at) === marker ||
+          field.value.startsWith(marker, at);
+        if (!adjacent) {
+          if (field.value.length + marker.length > field.maxLength) {
+            status.textContent = "小结已达长度上限，请缩短后再插入。";
+            return;
+          }
+          field.setRangeText(marker, at, at, "end");
+          editor.text = field.value;
+          if (!editor.review) editor.notice = `已插入证据 ${source.number}。点「保存专题」保存小结。`;
+        }
+        get("topic-evidence-preview").open = true;
+        syncTopicEditor(editor);
+        field.focus();
+      } catch (error) {
+        status.textContent = `插入失败。${error.message}`;
+      } finally {
+        insert.disabled = false;
+      }
+    });
+    item.querySelector("header").append(insert);
+    item.append(status);
+    return item;
+  }
+
   function topicPaper(session, paper) {
     const item = element("article", "", "topic-paper");
     const actions = element("div", "", "source-actions topic-paper-actions");
@@ -1289,7 +1393,7 @@
           note.textContent = page.note.text || "暂无笔记。";
           citations.replaceChildren();
         }
-        citations.append(...page.bookmarks.map((bookmark) => bookmarkItem(bookmark)));
+        citations.append(...page.bookmarks.map((bookmark) => topicBookmarkItem(session, bookmark)));
         next = page.next_before;
         loadMore.hidden = !next;
         status.textContent = citations.childElementCount ? "" : "暂无收藏。";
@@ -1320,6 +1424,7 @@
   function renderTopicPapers(session) {
     const list = get("topic-papers");
     list.replaceChildren(...session.papers.map((paper) => topicPaper(session, paper)));
+    get("find-topic-evidence").hidden = !session.papers.length;
     if (!session.papers.length) list.append(element("p", "还没有论文。", "feedback"));
     syncTopicScope(session);
     renderTopicPicker(session);
@@ -1410,6 +1515,13 @@
     editor.text = get("topic-text").value;
     if (!editor.review) editor.notice = "";
     syncTopicEditor(editor);
+  });
+  get("find-topic-evidence").addEventListener("click", () => {
+    get("topic-paper-message").textContent = "展开对应论文的「阅读笔记与收藏」，点「引用到小结」。";
+    get("topic-papers-title").focus();
+  });
+  get("topic-evidence-preview").addEventListener("toggle", () => {
+    if (topicSession?.editor && get("topic-evidence-preview").open) renderTopicEvidence(topicSession.editor);
   });
   get("topic-edit").addEventListener("submit", async (event) => {
     event.preventDefault();

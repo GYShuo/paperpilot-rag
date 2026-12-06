@@ -1,3 +1,4 @@
+import re
 from asyncio import to_thread
 from contextlib import asynccontextmanager
 from datetime import UTC
@@ -27,7 +28,12 @@ from paper_rag.data.paper_library import PaperLibrary, PaperRecord
 from paper_rag.data.paper_notes import PaperNote, PaperNotes, SavedCitation
 from paper_rag.data.pdf_parser import PaperPDFError
 from paper_rag.data.reading_history import ReadingHistory
-from paper_rag.data.research_topics import ResearchTopic, ResearchTopics, TopicListItem
+from paper_rag.data.research_topics import (
+    ResearchTopic,
+    ResearchTopics,
+    TopicEvidence,
+    TopicListItem,
+)
 from paper_rag.data.storage import storage_paths
 from paper_rag.generation.answer_parser import (
     AnswerValidationError,
@@ -55,6 +61,7 @@ from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 QA_ERROR_HEADER = "X-PaperPilot-Error"
 logger = getLogger(__name__)
 MAX_PDF_PAGES = 250
+TOPIC_EVIDENCE_MARKER = re.compile(r"〔证据 ([1-9][0-9]{0,11})〕")
 MODEL_ERRORS: dict[ModelErrorCode, tuple[int, str]] = {
     "model_timeout": (504, "模型服务响应超时，请稍后重试。"),
     "model_rate_limited": (429, "模型服务达到请求限额，请稍后重试。"),
@@ -224,12 +231,19 @@ class TopicPapers(BaseModel):
     paper_ids: list[str] = Field(min_length=1, max_length=200)
 
 
+class TopicEvidenceResponse(BaseModel):
+    number: int
+    question: str
+    citation: CitationResponse
+
+
 class TopicResponse(BaseModel):
     id: int
     title: str
     text: str
     version: int
     papers: list[PaperResponse]
+    evidence: list[TopicEvidenceResponse]
 
 
 TopicID = Annotated[int, PathParam(gt=0, le=2**63 - 1)]
@@ -242,6 +256,35 @@ def bookmark_response(item: SavedCitation) -> BookmarkResponse:
         citation=CitationResponse.model_validate_json(item.citation_json),
         created_at=item.created_at,
     )
+
+
+def topic_evidence_response(item: TopicEvidence) -> TopicEvidenceResponse:
+    return TopicEvidenceResponse(
+        number=item.number,
+        question=item.question,
+        citation=CitationResponse.model_validate_json(item.citation_json),
+    )
+
+
+def citation_fingerprint(citation: CitationResponse) -> str:
+    return sha256(
+        dumps(
+            [citation.page_number, citation.kind, citation.location_url, citation.text]
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def citation_location(request: Request, citation: CitationResponse) -> str:
+    return urljoin(str(request.base_url), citation.location_url or citation.source_url)
+
+
+def citation_label(citation: CitationResponse) -> str:
+    label = [f"第 {citation.page_number} 页"]
+    if citation.kind == "table":
+        label.append("表格行")
+    if citation.ocr:
+        label.append("OCR 转录")
+    return " · ".join(label)
 
 
 def markdown_quote(text: str) -> str:
@@ -440,17 +483,10 @@ def create_app(
             sections.append("暂无收藏。")
         for item in bookmarks:
             citation = CitationResponse.model_validate_json(item.citation_json)
-            url = urljoin(
-                str(request.base_url), citation.location_url or citation.source_url
-            )
-            label = [f"第 {citation.page_number} 页"]
-            if citation.kind == "table":
-                label.append("表格行")
-            if citation.ocr:
-                label.append("OCR 转录")
+            url = citation_location(request, citation)
             sections.extend(
                 [
-                    f"[{' · '.join(label)}](<{url}>)",
+                    f"[{citation_label(citation)}](<{url}>)",
                     markdown_quote(citation.text),
                     f"来源问题\n\n{markdown_quote(item.question)}",
                 ]
@@ -494,6 +530,9 @@ def create_app(
             text=topic.text,
             version=topic.version,
             papers=[paper_response(paper) for paper in papers],
+            evidence=[
+                topic_evidence_response(item) for item in topics.list_evidence(topic.id)
+            ],
         )
 
     @app.get("/topics")
@@ -508,11 +547,37 @@ def create_app(
     @app.get("/topics/{topic_id}.md")
     def export_topic(topic_id: TopicID, request: Request) -> Response:
         topic, papers = topic_sources(topic_id)
+        evidence = {
+            str(item.number): topic_evidence_response(item)
+            for item in topics.list_evidence(topic_id)
+        }
+        cited: dict[str, TopicEvidenceResponse] = {}
+
+        def insert_source(match: re.Match[str]) -> str:
+            number = match[1]
+            source = evidence.get(number)
+            if source is None:
+                return match[0]
+            cited[number] = source
+            return f"[证据 {number}](<{citation_location(request, source.citation)}>)"
+
         sections = [
             f"# {markdown_title(topic.title)}",
             "## 研究小结",
-            topic.text or "暂无小结。",
+            TOPIC_EVIDENCE_MARKER.sub(insert_source, topic.text) or "暂无小结。",
         ]
+        if cited:
+            sections.append("### 小结证据")
+        for number, source in cited.items():
+            citation = source.citation
+            sections.extend(
+                [
+                    f"**证据 {number}** · {markdown_title(citation.paper_title)}",
+                    f"[{citation_label(citation)}](<{citation_location(request, citation)}>)",
+                    markdown_quote(citation.text),
+                    f"来源问题\n\n{markdown_quote(source.question)}",
+                ]
+            )
         for paper in papers:
             sections.extend(notebook_markdown(paper, request, "##"))
         return markdown_attachment(sections, f"paperpilot-topic-{topic_id}.md")
@@ -529,6 +594,28 @@ def create_app(
             topic_sources(topic_id)
             raise HTTPException(status_code=409, detail="专题已在别处更新。")
         return result
+
+    @app.post("/topics/{topic_id}/evidence/{bookmark_id}")
+    def attach_topic_evidence(
+        topic_id: TopicID, bookmark_id: Annotated[int, PathParam(gt=0, le=2**63 - 1)]
+    ) -> TopicEvidenceResponse:
+        bookmark = notes.get_bookmark(bookmark_id)
+        if bookmark is None:
+            raise HTTPException(status_code=404, detail="找不到这条收藏引用。")
+        citation = CitationResponse.model_validate_json(bookmark.citation_json)
+        source = topics.capture_evidence(
+            topic_id,
+            citation.paper_id,
+            citation_fingerprint(citation),
+            question=bookmark.question,
+            citation_json=bookmark.citation_json,
+        )
+        if source is None:
+            topic_sources(topic_id)
+            raise HTTPException(
+                status_code=409, detail="请先把证据所在的论文加入当前专题。"
+            )
+        return topic_evidence_response(source)
 
     @app.put("/topics/{topic_id}/papers")
     def add_topic_papers(topic_id: TopicID, payload: TopicPapers) -> TopicResponse:
@@ -675,20 +762,10 @@ def create_app(
         if citation is None:
             raise HTTPException(status_code=404, detail="这条阅读记录没有该引用。")
         get_papers([citation.paper_id])
-        fingerprint = sha256(
-            dumps(
-                [
-                    citation.page_number,
-                    citation.kind,
-                    citation.location_url,
-                    citation.text,
-                ]
-            ).encode("utf-8")
-        ).hexdigest()
         return bookmark_response(
             notes.save_bookmark(
                 citation.paper_id,
-                fingerprint,
+                citation_fingerprint(citation),
                 entry.question,
                 citation.model_dump_json(),
             )

@@ -218,9 +218,18 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(
         client.post("/topics", json={"title": "论文筛选证据"}).raise_for_status().json()
     )
     topic_path = f"/topics/{topic['id']}"
+    evidence_path = f"{topic_path}/evidence/{saved['id']}"
+    assert client.post(evidence_path).status_code == 409
     client.put(
         f"{topic_path}/papers", json={"paper_ids": [paper_id]}
     ).raise_for_status()
+    evidence = client.post(evidence_path).raise_for_status().json()
+    assert evidence["number"] == 1
+    assert evidence["citation"] == saved["citation"]
+    assert client.post(evidence_path).raise_for_status().json() == evidence
+    summary = "开发集有 112 项〔证据 1〕。"
+    updated = {"title": "论文筛选证据", "text": summary, "version": 0}
+    client.put(topic_path, json=updated).raise_for_status()
     client.post(f"/papers/{paper_id}/archive").raise_for_status()
     backup = tmp_path / "notebook-backup"
     restored = tmp_path / "notebook-restored"
@@ -249,10 +258,37 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(
         assert "# 论文筛选证据" in topic_export.text
         assert "复查开发集的标注。" in topic_export.text
         assert question["question"] in topic_export.text
-        assert f"http://testserver{location}" in topic_export.text
+        inline = f"[证据 1](<http://testserver{location}>)"
+        assert f"开发集有 112 项{inline}。" in topic_export.text
+        assert "### 小结证据" in topic_export.text
+        assert recovered.get(topic_path).json()["evidence"] == [evidence]
         delete = f"/papers/{paper_id}/bookmarks/{saved['id']}"
         assert recovered.delete(delete).status_code == 204
         assert recovered.get(notebook).json()["bookmarks"] == []
+        resaved = (
+            recovered.post(f"{endpoint}/{citation['evidence_id']}")
+            .raise_for_status()
+            .json()
+        )
+        assert resaved["id"] != saved["id"]
+        assert (
+            recovered.post(f"{topic_path}/evidence/{resaved['id']}").json() == evidence
+        )
+        assert recovered.delete(f"{topic_path}/papers/{paper_id}").status_code == 204
+        assert (
+            recovered.post(f"{topic_path}/evidence/{resaved['id']}").status_code == 409
+        )
+        detached = recovered.get(f"{topic_path}.md").raise_for_status().text
+        assert f"开发集有 112 项{inline}。" in detached
+        assert "> Fold: Dev | NOINFO: 112" in detached
+        assert "复查开发集的标注。" not in detached
+        recovered.put(
+            topic_path, json={**updated, "text": "待复核〔证据 99〕", "version": 1}
+        ).raise_for_status()
+        without_reference = recovered.get(f"{topic_path}.md").raise_for_status().text
+        assert "待复核〔证据 99〕" in without_reference
+        assert "### 小结证据" not in without_reference
+        assert location not in without_reference
         recovered_history = recovered.get("/reading-history").raise_for_status().json()
         assert len(recovered_history["entries"]) == 2
 

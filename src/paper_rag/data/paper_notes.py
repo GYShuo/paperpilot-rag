@@ -29,6 +29,7 @@ class PaperNotes:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.row_factory = sqlite3.Row
             connection.execute(
@@ -124,6 +125,17 @@ class PaperNotes:
                 (paper_id, fingerprint),
             ).fetchone()
             return SavedCitation(**dict(row))
+
+    def get_bookmark(self, bookmark_id: int) -> SavedCitation | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, question, citation_json, created_at
+                FROM paper_bookmarks WHERE id = ?
+                """,
+                (bookmark_id,),
+            ).fetchone()
+        return SavedCitation(**dict(row)) if row else None
 
     def remove_bookmark(self, paper_id: str, bookmark_id: int) -> None:
         with self._connect() as connection:

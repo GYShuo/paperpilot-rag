@@ -20,6 +20,13 @@ class TopicListItem:
     paper_count: int
 
 
+@dataclass(frozen=True)
+class TopicEvidence:
+    number: int
+    question: str
+    citation_json: str
+
+
 def ensure_topic_history_schema(connection: sqlite3.Connection) -> None:
     connection.execute(
         """
@@ -61,6 +68,20 @@ class ResearchTopics:
                     topic_id INTEGER NOT NULL REFERENCES research_topics (id) ON DELETE CASCADE,
                     paper_id TEXT NOT NULL,
                     PRIMARY KEY (topic_id, paper_id)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS research_topic_evidence (
+                    topic_id INTEGER NOT NULL REFERENCES research_topics (id) ON DELETE CASCADE,
+                    number INTEGER NOT NULL,
+                    paper_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    question TEXT NOT NULL,
+                    citation_json TEXT NOT NULL,
+                    PRIMARY KEY (topic_id, number),
+                    UNIQUE (topic_id, paper_id, fingerprint)
                 )
                 """
             )
@@ -142,6 +163,53 @@ class ResearchTopics:
                 "DELETE FROM research_topic_papers WHERE topic_id = ? AND paper_id = ?",
                 (topic_id, paper_id),
             )
+
+    def list_evidence(self, topic_id: int) -> list[TopicEvidence]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT number, question, citation_json
+                FROM research_topic_evidence WHERE topic_id = ? ORDER BY number
+                """,
+                (topic_id,),
+            ).fetchall()
+        return [TopicEvidence(**dict(row)) for row in rows]
+
+    def capture_evidence(
+        self,
+        topic_id: int,
+        paper_id: str,
+        fingerprint: str,
+        *,
+        question: str,
+        citation_json: str,
+    ) -> TopicEvidence | None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            member = connection.execute(
+                "SELECT 1 FROM research_topic_papers WHERE topic_id = ? AND paper_id = ?",
+                (topic_id, paper_id),
+            ).fetchone()
+            if not member:
+                return None
+            connection.execute(
+                """
+                INSERT INTO research_topic_evidence
+                    (topic_id, number, paper_id, fingerprint, question, citation_json)
+                SELECT ?, COALESCE(MAX(number), 0) + 1, ?, ?, ?, ?
+                FROM research_topic_evidence WHERE topic_id = ?
+                ON CONFLICT (topic_id, paper_id, fingerprint) DO NOTHING
+                """,
+                (topic_id, paper_id, fingerprint, question, citation_json, topic_id),
+            )
+            row = connection.execute(
+                """
+                SELECT number, question, citation_json FROM research_topic_evidence
+                WHERE topic_id = ? AND paper_id = ? AND fingerprint = ?
+                """,
+                (topic_id, paper_id, fingerprint),
+            ).fetchone()
+        return TopicEvidence(**dict(row))
 
     def delete(self, topic_id: int) -> bool:
         with self._connect() as connection:
