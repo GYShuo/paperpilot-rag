@@ -4,14 +4,16 @@ from datetime import UTC
 from email.utils import format_datetime, parsedate_to_datetime
 from functools import cache
 from hashlib import file_digest, sha256
+from html import escape
 from ipaddress import ip_address
+from json import dumps
 from logging import getLogger
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from threading import Event, Lock, Thread
 from time import perf_counter
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
@@ -21,6 +23,7 @@ from paper_rag.api.pdf_location import parse_page_region, render_pdf_location
 from paper_rag.api.uploads import store_pdf
 from paper_rag.data.import_jobs import ImportJob, ImportJobs, ImportKind, ImportStatus
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
+from paper_rag.data.paper_notes import PaperNote, PaperNotes, SavedCitation
 from paper_rag.data.pdf_parser import PaperPDFError
 from paper_rag.data.reading_history import ReadingHistory
 from paper_rag.data.storage import storage_paths
@@ -179,6 +182,37 @@ class ReadingHistoryPage(BaseModel):
     next_before: int | None = None
 
 
+class PaperNoteUpdate(BaseModel):
+    text: str = Field(max_length=20000)
+    version: int = Field(ge=0)
+
+
+class BookmarkResponse(BaseModel):
+    id: int
+    question: str
+    citation: CitationResponse
+    created_at: str
+
+
+class NotebookResponse(BaseModel):
+    note: PaperNote
+    bookmarks: list[BookmarkResponse]
+    next_before: int | None = None
+
+
+def bookmark_response(item: SavedCitation) -> BookmarkResponse:
+    return BookmarkResponse(
+        id=item.id,
+        question=item.question,
+        citation=CitationResponse.model_validate_json(item.citation_json),
+        created_at=item.created_at,
+    )
+
+
+def markdown_quote(text: str) -> str:
+    return "\n".join(f"> {escape(line, quote=False)}" for line in text.splitlines())
+
+
 def model_info(config: LLMConfig) -> ModelInfo:
     host = (config.base_url.host or "").strip("[]")
     try:
@@ -215,6 +249,7 @@ def create_app(
     library = PaperLibrary(db_path)
     jobs = ImportJobs(db_path)
     history = ReadingHistory(db_path)
+    notes = PaperNotes(db_path)
     staging_lock = Lock()
     import_lock = Lock()
     embedder_init_lock = Lock()
@@ -321,6 +356,76 @@ def create_app(
     @app.get("/papers/{paper_id}")
     def get_paper(paper_id: str) -> PaperResponse:
         return paper_response(get_papers([paper_id])[0])
+
+    @app.get("/papers/{paper_id}/notebook")
+    def read_notebook(
+        paper_id: str,
+        response: Response,
+        limit: Annotated[int, Query(ge=1, le=40)] = 16,
+        before: Annotated[int | None, Query(gt=0)] = None,
+    ) -> NotebookResponse:
+        get_papers([paper_id])
+        note, bookmarks = notes.read_notebook(paper_id, limit=limit + 1, before=before)
+        response.headers["Cache-Control"] = "no-store"
+        return NotebookResponse(
+            note=note,
+            bookmarks=[bookmark_response(item) for item in bookmarks[:limit]],
+            next_before=bookmarks[limit - 1].id if len(bookmarks) > limit else None,
+        )
+
+    @app.get("/papers/{paper_id}/notebook.md")
+    def export_notebook(paper_id: str, request: Request) -> Response:
+        paper = get_papers([paper_id])[0]
+        note, bookmarks = notes.read_notebook(paper_id)
+        title = escape(" ".join(paper.title.split()), quote=False)
+        original = request.url_for("get_paper_pdf", paper_id=paper_id)
+        sections = [
+            f"# {title}",
+            f"[打开论文原文](<{original}>)",
+            "## 阅读笔记",
+            note.text or "暂无笔记。",
+            "## 收藏引用",
+        ]
+        if not bookmarks:
+            sections.append("暂无收藏。")
+        for item in bookmarks:
+            citation = CitationResponse.model_validate_json(item.citation_json)
+            url = urljoin(
+                str(request.base_url), citation.location_url or citation.source_url
+            )
+            label = [f"第 {citation.page_number} 页"]
+            if citation.kind == "table":
+                label.append("表格行")
+            if citation.ocr:
+                label.append("OCR 转录")
+            sections.extend(
+                [
+                    f"[{' · '.join(label)}](<{url}>)",
+                    markdown_quote(citation.text),
+                    f"来源问题\n\n{markdown_quote(item.question)}",
+                ]
+            )
+        return Response(
+            "\n\n".join(sections) + "\n",
+            media_type="text/markdown",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": f'attachment; filename="paperpilot-{paper.sha256[:12]}.md"',
+            },
+        )
+
+    @app.put("/papers/{paper_id}/notebook")
+    def update_note(paper_id: str, payload: PaperNoteUpdate) -> PaperNote:
+        get_papers([paper_id])
+        updated = notes.save_note(paper_id, payload.text, payload.version)
+        if updated is None:
+            raise HTTPException(status_code=409, detail="笔记已在别处更新。")
+        return updated
+
+    @app.delete("/papers/{paper_id}/bookmarks/{bookmark_id}", status_code=204)
+    def delete_bookmark(paper_id: str, bookmark_id: int) -> None:
+        get_papers([paper_id])
+        notes.remove_bookmark(paper_id, bookmark_id)
 
     @app.post("/papers/{paper_id}/archive")
     def archive_paper(paper_id: str) -> PaperResponse:
@@ -437,6 +542,37 @@ def create_app(
         if reused:
             response.status_code = 200
         return UploadResponse(paper=paper_response(record), reused_index=reused)
+
+    @app.post("/reading-history/{entry_id}/bookmarks/{evidence_id}")
+    def bookmark_citation(entry_id: int, evidence_id: str) -> BookmarkResponse:
+        entry = history.get(entry_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="找不到这条阅读记录。")
+        result = AskResponse.model_validate_json(entry.result_json)
+        citation = next(
+            (item for item in result.citations if item.evidence_id == evidence_id), None
+        )
+        if citation is None:
+            raise HTTPException(status_code=404, detail="这条阅读记录没有该引用。")
+        get_papers([citation.paper_id])
+        fingerprint = sha256(
+            dumps(
+                [
+                    citation.page_number,
+                    citation.kind,
+                    citation.location_url,
+                    citation.text,
+                ]
+            ).encode("utf-8")
+        ).hexdigest()
+        return bookmark_response(
+            notes.save_bookmark(
+                citation.paper_id,
+                fingerprint,
+                entry.question,
+                citation.model_dump_json(),
+            )
+        )
 
     @app.get("/reading-history")
     def list_reading_history(

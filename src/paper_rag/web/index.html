@@ -98,7 +98,7 @@
   }
   .room-head h2 { font-size: 16px; }
   .model-status { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-  #toggle-history { margin-left: auto; font-size: 13px; }
+  #toggle-history, #close-notebook { margin-left: auto; font-size: 13px; }
   .history-filter {
     display: flex; gap: 8px; padding: 10px 24px;
     background: var(--paper); border-bottom: 1px solid var(--line);
@@ -153,6 +153,33 @@
   .source p { margin: 8px 0; font-size: 13px; }
   .source a { font-size: 13px; }
   .source-actions { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+  .bookmark-control { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+  .bookmark-control button { font-size: 13px; }
+  .notebook-mode :is(#thread, #composer, #history-form, #toggle-history, #model-status) {
+    display: none;
+  }
+  .notebook { min-height: 0; flex: 1; overflow: auto; padding: 24px clamp(14px, 5vw, 56px); }
+  .notebook-wrap { display: grid; gap: 26px; max-width: 760px; margin: 0 auto; }
+  .notebook-heading { display: grid; gap: 7px; align-items: start; }
+  .notebook-heading h3 {
+    margin: 0; font-size: 21px; line-height: 1.38; overflow-wrap: anywhere;
+  }
+  .notebook-heading a { font-size: 13px; }
+  .notebook-form { display: grid; gap: 8px; }
+  .notebook-form label, .bookmarks-heading { margin: 0; font-weight: 650; }
+  .notebook-form textarea {
+    min-height: 155px; max-height: none; padding: 11px 12px;
+    border: 1px solid var(--line); border-radius: 10px; background: var(--paper);
+  }
+  .notebook-form footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .note-version { padding: 8px 11px; background: var(--soft); border-radius: 8px; font-size: 13px; }
+  .note-version p, .bookmark-item blockquote { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .notebook-toolbar { display: flex; align-items: baseline; gap: 10px; margin-bottom: 5px; }
+  .bookmarks-heading { font-size: 16px; }
+  .bookmark-item { padding: 11px 0; border-bottom: 1px solid var(--line); }
+  .bookmark-item header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; font-size: 13px; }
+  .bookmark-item header .link-button { margin-left: auto; }
+  .bookmark-item blockquote { margin: 6px 0; }
   .reference {
     padding: 0 3px; border: 0; border-radius: 4px;
     background: var(--soft); color: var(--green); font: inherit;
@@ -191,7 +218,8 @@
     }
     .room-head h2 { grid-area: title; }
     .room-head .model-status { grid-area: model; }
-    #toggle-history { grid-area: action; margin-left: 0; }
+    #toggle-history, #close-notebook { grid-area: action; margin-left: 0; }
+    .notebook { padding-top: 17px; }
     .history-filter { padding-inline: 14px; }
     .thread { padding-top: 14px; }
     .welcome img { width: min(165px, 60%); }
@@ -225,13 +253,46 @@
     </div>
   </aside>
 
-  <main class="room">
+  <main class="room" id="room">
     <div class="room-head">
-      <h2>论文问答</h2>
+      <h2 id="room-title">论文问答</h2>
       <p id="model-status" class="model-status" role="status" hidden></p>
       <button class="link-button" id="toggle-history" type="button"
         aria-expanded="false" aria-controls="history-form">查找历史</button>
+      <button class="link-button" id="close-notebook" type="button" hidden>返回问答</button>
     </div>
+    <section class="notebook" id="notebook" aria-labelledby="notebook-title" hidden>
+      <div class="notebook-wrap">
+        <header class="notebook-heading">
+          <h3 id="notebook-title" tabindex="-1"></h3>
+          <div class="source-actions">
+            <a id="notebook-source" target="_blank" rel="noopener">打开原文 ↗</a>
+            <a id="export-notebook" download title="导出已保存的笔记和全部收藏">导出 Markdown</a>
+          </div>
+        </header>
+        <form class="notebook-form" id="notebook-form">
+          <label for="note-text">阅读笔记</label>
+          <textarea id="note-text" maxlength="20000" rows="6" placeholder="记录这篇论文的发现或待核查的问题…" disabled></textarea>
+          <footer>
+            <button class="button" id="save-note" type="submit" disabled>保存笔记</button>
+            <p class="feedback" id="note-message" role="status"></p>
+          </footer>
+          <details class="note-version" id="note-version" hidden>
+            <summary>查看另一处保存的版本</summary>
+            <p id="other-note"></p>
+          </details>
+        </form>
+        <section aria-labelledby="bookmarks-title">
+          <div class="notebook-toolbar">
+            <h3 class="bookmarks-heading" id="bookmarks-title">收藏引用</h3>
+            <button class="link-button" id="retry-notebook" type="button" hidden>重新加载</button>
+          </div>
+          <p class="feedback" id="bookmark-message" role="status"></p>
+          <div id="bookmark-list"></div>
+          <button class="link-button" id="more-bookmarks" type="button" hidden>加载更早收藏</button>
+        </section>
+      </div>
+    </section>
     <form class="history-filter" id="history-form" role="search" aria-label="查找阅读历史" hidden>
       <input class="search" id="history-query" type="search" maxlength="120"
         placeholder="按问题、回答或论文标题查找" aria-label="按问题、回答或论文标题查找">
@@ -291,6 +352,8 @@
   let readingRequest = 0;
   let readingBefore = null;
   let readingQuery = "";
+  let notebookState = null;
+  const noteEditors = new Map();
   const liveHistoryIds = new Set();
   const historyDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 
@@ -312,6 +375,7 @@
 
   async function request(path, options) {
     const response = await fetch(path, options);
+    if (response.status === 204) return null;
     const data = await response.json().catch(() => null);
     if (!response.ok) {
       if (response.status === 429) {
@@ -332,7 +396,7 @@
       const message = Array.isArray(detail)
         ? detail.map((item) => item.msg).filter(Boolean).join("，")
         : typeof detail === "string" ? detail : "";
-      throw new Error(message || `请求失败（${response.status}）`);
+      throw Object.assign(new Error(message || `请求失败（${response.status}）`), { status: response.status });
     }
     if (data === null) throw new Error("服务返回了无法读取的数据");
     return data;
@@ -442,6 +506,11 @@
       const pdfLink = paperPdfLink(paper.paper_id, "打开原文 ↗");
       pdfLink.setAttribute("aria-label", `打开原文：${paper.title}`);
       actions.append(pdfLink);
+      const notebook = element("button", "笔记", "link-button");
+      notebook.type = "button";
+      notebook.setAttribute("aria-label", `查看笔记 · ${paper.title}`);
+      notebook.addEventListener("click", () => showNotebook(paper.paper_id, paper.title, notebook));
+      actions.append(notebook);
       if (paper.status === "archived") {
         actions.append(paperAction(paper, "恢复", "restore"));
       } else {
@@ -611,7 +680,41 @@
     return { item, body };
   }
 
-  function showCitations(item, citations) {
+  function bookmarkControl(historyId, evidenceId) {
+    const controls = element("div", "", "bookmark-control");
+    const save = element("button", "收藏引用", "link-button");
+    save.type = "button";
+    const status = element("span", "", "feedback");
+    status.setAttribute("role", "status");
+    const open = element("button", "查看笔记", "link-button");
+    open.type = "button";
+    open.hidden = true;
+    save.addEventListener("click", async () => {
+      save.disabled = true;
+      save.textContent = "正在收藏…";
+      status.textContent = "";
+      try {
+        const result = await request(
+          `/reading-history/${historyId}/bookmarks/${encodeURIComponent(evidenceId)}`,
+          { method: "POST" },
+        );
+        open.onclick = () => showNotebook(result.citation.paper_id, result.citation.paper_title, open);
+        open.hidden = false;
+        status.textContent = "已收藏";
+        status.classList.remove("error");
+      } catch (error) {
+        status.textContent = `收藏失败。${error.message}`;
+        status.classList.add("error");
+      } finally {
+        save.disabled = false;
+        save.textContent = "收藏引用";
+      }
+    });
+    controls.append(save, status, open);
+    return controls;
+  }
+
+  function showCitations(item, citations, historyId) {
     const references = new Map();
     if (!citations.length) return references;
     const list = element("div", "", "source-list");
@@ -635,6 +738,7 @@
           actions.append(paperPdfLink(citation.paper_id, "定位表格行 ↗", page, locationUrl));
         }
         actions.append(paperPdfLink(citation.paper_id, pdfLabel, page));
+        if (historyId) actions.append(bookmarkControl(historyId, id));
         details.append(actions);
       }
       references.set(id, { details, label, page, paperId: citation.paper_id, isTable, locationUrl });
@@ -644,10 +748,11 @@
     return references;
   }
 
-  function showAnswer(item, body, result) {
-    const references = showCitations(item, result.citations || []);
+  function showAnswer(item, body, result, historyId) {
+    const hasClaims = result.answerable && result.claims?.length;
+    const references = showCitations(item, result.citations || [], hasClaims ? null : historyId);
     body.replaceChildren();
-    if (result.answerable && result.claims?.length) {
+    if (hasClaims) {
       for (const claim of result.claims) {
         const section = element("div", "", "answer-claim");
         section.append(element("p", claim.text));
@@ -672,6 +777,7 @@
             excerpt.textContent = quote;
           }
           evidence.append(caption, excerpt);
+          if (historyId && source?.paperId) evidence.append(bookmarkControl(historyId, evidence_id));
           section.append(evidence);
         }
         body.append(section);
@@ -688,6 +794,181 @@
       body.append(part.startsWith("[") && details ? referenceButton(id, details) : part);
     }
   }
+
+  function syncNoteEditor(editor, loadText = false) {
+    const input = get("note-text");
+    if (loadText) input.value = editor.draft;
+    input.disabled = !editor.saved;
+    const dirty = editor.draft !== editor.saved?.text;
+    get("save-note").disabled = !editor.saved || !dirty || editor.saving;
+    get("note-message").textContent = editor.saving ? "正在保存…" :
+      editor.notice || (editor.saved ? (dirty ? "有未保存的改动。" : "") : "正在加载笔记…");
+    get("note-version").hidden = editor.review === null;
+    get("other-note").textContent = editor.review === "" ? "已保存版本为空。" : editor.review;
+  }
+
+  function applyNoteSnapshot(editor, note) {
+    if (!editor.saved || editor.draft === editor.saved.text) {
+      editor.draft = note.text;
+      editor.review = null;
+      editor.notice = "";
+    } else if (editor.saved.version !== note.version && editor.draft !== note.text) {
+      editor.review = note.text;
+      editor.notice = "检测到另一处修改。对照版本后，再次保存会更新笔记。";
+    } else if (editor.draft === note.text) {
+      editor.review = null;
+      editor.notice = "已保存";
+    }
+    editor.saved = note;
+  }
+
+  function bookmarkItem(session, bookmark) {
+    const citation = bookmark.citation;
+    const item = element("article", "", "bookmark-item");
+    const header = element("header");
+    const label = [`第 ${citation.page_number} 页`, citation.kind === "table" && "表格行",
+      citation.ocr && "OCR 转录"].filter(Boolean).join(" · ");
+    const remove = element("button", "取消收藏", "link-button");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `取消收藏 · ${label}`);
+    const status = element("p", "", "feedback error");
+    status.setAttribute("role", "status");
+    remove.addEventListener("click", async () => {
+      remove.disabled = true;
+      status.textContent = "";
+      try {
+        await request(`/papers/${encodeURIComponent(session.paperId)}/bookmarks/${bookmark.id}`, { method: "DELETE" });
+        item.remove();
+        if (notebookState === session && !get("bookmark-list").childElementCount && !session.before) {
+          get("bookmark-message").textContent = "可从问答的引用旁收藏证据。";
+        }
+      } catch (error) {
+        status.textContent = error.message;
+        remove.disabled = false;
+      }
+    });
+    header.append(paperPdfLink(
+      citation.paper_id, `打开原文 · ${label} ↗`, citation.page_number, citation.location_url,
+    ), remove);
+    const question = element("details", "", "feedback");
+    question.append(element("summary", "来源问题"), element("p", bookmark.question));
+    item.append(header, element("blockquote", citation.text), question, status);
+    return item;
+  }
+
+  async function loadNotebook(session, older = false) {
+    if (session.loading) return;
+    session.loading = true;
+    const status = get("bookmark-message");
+    const more = get("more-bookmarks");
+    const retry = get("retry-notebook");
+    more.disabled = true;
+    retry.hidden = true;
+    status.textContent = "正在加载收藏…";
+    const params = older ? `?before=${session.before}` : "";
+    try {
+      const page = await request(`/papers/${encodeURIComponent(session.paperId)}/notebook${params}`);
+      if (notebookState !== session) return;
+      const bookmarks = get("bookmark-list");
+      const items = page.bookmarks.map((bookmark) => bookmarkItem(session, bookmark));
+      if (older) {
+        bookmarks.append(...items);
+      } else {
+        bookmarks.replaceChildren(...items);
+        // A note save can finish while a refresh is in flight.
+        if (page.note.version >= (session.editor.saved?.version || 0)) {
+          applyNoteSnapshot(session.editor, page.note);
+        }
+        syncNoteEditor(session.editor, true);
+      }
+      session.before = page.next_before;
+      more.hidden = !session.before;
+      status.textContent = items.length || older ? "" : "可从问答的引用旁收藏证据。";
+    } catch (error) {
+      if (notebookState !== session) return;
+      status.textContent = `加载失败。${error.message}`;
+      if (!session.editor.saved) get("note-message").textContent = "请重新加载这篇论文的笔记。";
+      retry.hidden = false;
+      retry.onclick = () => loadNotebook(session, older);
+    } finally {
+      session.loading = false;
+      if (notebookState === session) more.disabled = false;
+    }
+  }
+
+  function showNotebook(paperId, title, opener) {
+    if (!noteEditors.has(paperId)) {
+      noteEditors.set(paperId, { draft: "", saved: null, review: null, notice: "", saving: false });
+    }
+    const session = { paperId, opener, editor: noteEditors.get(paperId), before: null, loading: false };
+    notebookState = session;
+    get("room").classList.add("notebook-mode");
+    get("room-title").textContent = "论文笔记";
+    get("close-notebook").hidden = false;
+    get("notebook").hidden = false;
+    get("notebook").scrollTop = 0;
+    get("notebook-title").textContent = title;
+    get("notebook-source").href = paperPdfLink(paperId, "").href;
+    get("export-notebook").href = `/papers/${encodeURIComponent(paperId)}/notebook.md`;
+    get("note-version").open = false;
+    get("bookmark-list").replaceChildren();
+    get("more-bookmarks").hidden = true;
+    if (compact.matches) showLibrary(false);
+    get("notebook-title").focus();
+    syncNoteEditor(session.editor, true);
+    void loadNotebook(session);
+  }
+
+  get("close-notebook").addEventListener("click", () => {
+    const opener = notebookState?.opener;
+    notebookState = null;
+    get("room").classList.remove("notebook-mode");
+    get("room-title").textContent = "论文问答";
+    get("notebook").hidden = true;
+    get("close-notebook").hidden = true;
+    const target = opener?.isConnected && opener.getClientRects().length ? opener : get("toggle-history");
+    target.focus();
+  });
+  get("more-bookmarks").addEventListener("click", () => {
+    if (notebookState?.before) void loadNotebook(notebookState, true);
+  });
+  get("note-text").addEventListener("input", (event) => {
+    if (!notebookState) return;
+    const { editor } = notebookState;
+    editor.draft = event.target.value;
+    if (editor.review === null) editor.notice = "";
+    syncNoteEditor(editor);
+  });
+  get("notebook-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!notebookState || get("save-note").disabled) return;
+    const { paperId, editor } = notebookState;
+    const url = `/papers/${encodeURIComponent(paperId)}/notebook`;
+    editor.saving = true;
+    editor.notice = "";
+    syncNoteEditor(editor);
+    try {
+      editor.saved = await request(url, {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: editor.draft, version: editor.saved.version }),
+      });
+      editor.review = null;
+      editor.notice = editor.draft === editor.saved.text ? "已保存" : "";
+    } catch (error) {
+      editor.notice = `保存失败。${error.message}`;
+      if (error.status === 409) {
+        try {
+          const { note } = await request(`${url}?limit=1`);
+          applyNoteSnapshot(editor, note);
+        } catch (refreshError) {
+          editor.notice = `同步笔记失败。${refreshError.message} 草稿仍在，请重试。`;
+        }
+      }
+    } finally {
+      editor.saving = false;
+      if (notebookState?.editor === editor) syncNoteEditor(editor, true);
+    }
+  });
 
   function showPaperScope(node, papers) {
     node.textContent = `检索范围 · ${papers.map(({ title }) => title).join("、")}`;
@@ -798,7 +1079,7 @@
     question.append(scope);
     showFollowUpDetails(question, entry.question, entry.result);
     const { item, body } = messageCard("PaperPilot", "", "assistant");
-    showAnswer(item, body, entry.result);
+    showAnswer(item, body, entry.result, entry.id);
     addReadingActions(item, entry.question, entry.result, new Date(entry.created_at), entry.id);
     exchange.append(question, item);
     return exchange;
@@ -983,7 +1264,7 @@
       }
       showPaperScope(scope, result.paper_scope);
       showFollowUpDetails(questionItem, question, result);
-      showAnswer(item, body, result);
+      showAnswer(item, body, result, result.history_id);
       addReadingActions(item, question, result, new Date(), result.history_id);
       if (result.model) {
         showModel(result.model);

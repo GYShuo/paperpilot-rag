@@ -108,7 +108,9 @@ def model_response(**payload):
     )
 
 
-def test_table_citation_returns_the_indexed_row_and_pdf_page(workspace):
+def test_table_citation_returns_the_indexed_row_and_pdf_page(
+    workspace, tmp_path, monkeypatch
+):
     client, _, complete = workspace
     with pymupdf.open() as document:
         document.new_page().insert_text((72, 72), "Abstract.")
@@ -146,13 +148,12 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(workspace):
         )
 
     complete.side_effect = answer
-    response = client.post(
-        "/ask",
-        json={
-            "question": "What is the development set's NOINFO count?",
-            "paper_ids": [paper_id],
-        },
-    )
+    question = {
+        "question": "What is the development set's NOINFO count?",
+        "paper_ids": [paper_id],
+        "save_to_history": True,
+    }
+    response = client.post("/ask", json=question)
     assert response.status_code == 200, response.text
     result = response.json()
     (citation,) = result["citations"]
@@ -186,6 +187,89 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(workspace):
         str(url.copy_merge_params({"quad": ",".join(map(str, crossed))}))
     )
     assert invalid.status_code == 422
+
+    notebook = f"/papers/{paper_id}/notebook"
+    assert (
+        client.put(
+            notebook, json={"text": "复查开发集的标注。", "version": 0}
+        ).status_code
+        == 200
+    )
+    endpoint = f"/reading-history/{result['history_id']}/bookmarks"
+    assert client.post(f"{endpoint}/E999").status_code == 404
+    saved = (
+        client.post(f"{endpoint}/{citation['evidence_id']}").raise_for_status().json()
+    )
+    assert saved["citation"]["location_url"] == location
+    assert saved["question"] == question["question"]
+    assert client.post(f"{endpoint}/{citation['evidence_id']}").json() == saved
+    another = client.post("/ask", json=question).raise_for_status().json()
+    duplicate = (
+        client.post(
+            f"/reading-history/{another['history_id']}/bookmarks/{another['citations'][0]['evidence_id']}"
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert duplicate["id"] == saved["id"]
+    assert client.get(notebook).json()["bookmarks"] == [saved]
+
+    client.post(f"/papers/{paper_id}/archive").raise_for_status()
+    backup = tmp_path / "notebook-backup"
+    restored = tmp_path / "notebook-restored"
+    backup_library(tmp_path / "library.db", backup)
+    restore_library(backup, restored)
+    monkeypatch.setenv("PAPERPILOT_DATA_DIR", str(restored))
+    with TestClient(create_app(process_imports=False)) as recovered:
+        loaded = recovered.get(notebook).raise_for_status().json()
+        assert loaded["note"]["text"] == "复查开发集的标注。"
+        [bookmark] = loaded["bookmarks"]
+        assert bookmark["citation"]["source_url"] == f"/papers/{paper_id}/pdf#page=2"
+        assert (
+            'id="row-marker"'
+            in recovered.get(bookmark["citation"]["location_url"]).text
+        )
+        exported = recovered.get(f"{notebook}.md").raise_for_status()
+        assert exported.headers["content-type"].startswith("text/markdown")
+        assert exported.headers["content-disposition"].startswith("attachment;")
+        assert exported.headers["cache-control"] == "no-store"
+        assert "复查开发集的标注。" in exported.text
+        assert question["question"] in exported.text
+        assert "> Fold: Dev | NOINFO: 112" in exported.text
+        assert f"http://testserver{location}" in exported.text
+        assert str(tmp_path) not in exported.text
+        delete = f"/papers/{paper_id}/bookmarks/{saved['id']}"
+        assert recovered.delete(delete).status_code == 204
+        assert recovered.get(notebook).json()["bookmarks"] == []
+        recovered_history = recovered.get("/reading-history").raise_for_status().json()
+        assert len(recovered_history["entries"]) == 2
+
+
+def test_notebook_rejects_a_stale_save_and_keeps_papers_separate(workspace):
+    client, _, complete = workspace
+    first, _ = upload_pdf(client, "Study A", FIRST_EVIDENCE)
+    second, _ = upload_pdf(client, "Study B", SECOND_EVIDENCE)
+    notes = f"/papers/{first}/notebook"
+    assert client.get(notes).raise_for_status().json() == {
+        "note": {"text": "", "version": 0, "updated_at": None},
+        "bookmarks": [],
+        "next_before": None,
+    }
+    written = client.put(notes, json={"text": "研究方法\n核对样本量", "version": 0})
+    assert written.raise_for_status().json()["version"] == 1
+    stale = client.put(notes, json={"text": "另一窗口的旧草稿", "version": 0})
+    assert stale.status_code == 409
+    assert client.get(notes).json()["note"]["text"] == "研究方法\n核对样本量"
+    again = client.put(notes, json={"text": "研究方法\n已核对样本量", "version": 1})
+    assert again.raise_for_status().json()["version"] == 2
+    assert client.get(f"/papers/{second}/notebook").json()["note"]["text"] == ""
+    assert (
+        client.put(
+            "/papers/unknown/notebook", json={"text": "未知", "version": 0}
+        ).status_code
+        == 404
+    )
+    complete.assert_not_called()
 
 
 def test_location_marker_covers_the_requested_region_of_a_rotated_pdf():
