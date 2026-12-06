@@ -934,3 +934,122 @@ def test_reading_history_is_opt_in_searchable_and_restored(
         [citation] = entry["result"]["citations"]
         assert citation["source_url"] == f"/papers/{paper_id}/pdf#page=2"
         assert recovered.get(citation["source_url"]).content == pdf
+
+
+def test_follow_up_resolves_a_saved_question_and_retrieves_fresh_evidence(workspace):
+    client, encode_query, complete = workspace
+    first, _ = upload_pdf(
+        client, "Portal Reset Study", FIRST_EVIDENCE + " Each participant received $12."
+    )
+    second, _ = upload_pdf(client, "Reset Controller Study", SECOND_EVIDENCE)
+    initial_question = "How many people took part in the user study?"
+    count = model_response(
+        claims=[
+            {
+                "text": "There were 28 participants.",
+                "citations": [{"evidence_id": "E1", "quote": "28 participants"}],
+            }
+        ]
+    )
+    amount = model_response(
+        claims=[
+            {
+                "text": "They received $12 each.",
+                "citations": [
+                    {"evidence_id": "E1", "quote": "Each participant received $12."}
+                ],
+            }
+        ]
+    )
+    standalone = "How much did each participant receive for the user study?"
+    complete.side_effect = [
+        count,
+        model_response(question=standalone),
+        amount,
+        model_response(question=standalone),
+        amount,
+    ]
+    selection = {"paper_ids": [first], "save_to_history": True}
+    initial = (
+        client.post("/ask", json={**selection, "question": initial_question})
+        .raise_for_status()
+        .json()
+    )
+    parent = initial["history_id"]
+    question = "How much did they receive each?"
+    payload = {**selection, "question": question, "follow_up_to": parent}
+
+    missing = client.post("/ask", json={**payload, "follow_up_to": parent + 1})
+    assert missing.status_code == 404
+    extra = client.post("/ask", json={**payload, "paper_ids": [first, second]})
+    assert extra.status_code == 409
+    assert complete.call_count == 1
+    answer = client.post("/ask", json=payload).raise_for_status().json()
+    assert answer["follow_up"] == {"history_id": parent, "question": initial_question}
+    assert answer["resolved_question"] == standalone
+    assert (
+        answer["claims"][0]["citations"][0]["quote"] == "Each participant received $12."
+    )
+    assert answer["citations"][0]["paper_id"] == first
+    encode_query.assert_called_with(standalone)
+
+    rewritten = json.loads(complete.call_args_list[1].kwargs["messages"][1]["content"])
+    assert rewritten["previous_question"] == initial_question
+    assert rewritten["previous_answer"] == "There were 28 participants."
+    assert "citations" not in rewritten
+    assert rewritten["follow_up"] == question
+    assert standalone in complete.call_args_list[2].kwargs["messages"][1]["content"]
+
+    following = (
+        client.post(
+            "/ask",
+            json={
+                **payload,
+                "question": "What was that amount?",
+                "follow_up_to": answer["history_id"],
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert following["follow_up"]["question"] == question
+    latest_context = json.loads(
+        complete.call_args_list[3].kwargs["messages"][1]["content"]
+    )
+    assert latest_context["previous_question"] == standalone
+    history = (
+        client.get("/reading-history?limit=1").raise_for_status().json()["entries"][0]
+    )
+    assert history["result"]["follow_up"] == following["follow_up"]
+
+
+def test_follow_up_rejects_an_unresolved_reference_or_language_change(workspace):
+    client, encode_query, complete = workspace
+    paper_id, _ = upload_pdf(client, "Portal Reset Study", FIRST_EVIDENCE)
+    complete.side_effect = [
+        model_response(claims=[]),
+        model_response(question=None),
+        model_response(question="A question in the wrong language"),
+    ]
+    selection = {"paper_ids": [paper_id], "save_to_history": True}
+    parent = (
+        client.post(
+            "/ask",
+            json={
+                **selection,
+                "question": "When did the study end?",
+            },
+        )
+        .raise_for_status()
+        .json()["history_id"]
+    )
+    follow_up = {**selection, "question": "那它呢？", "follow_up_to": parent}
+
+    invalid = client.post("/ask", json=follow_up)
+    assert invalid.status_code == 422
+    assert "指的对象" in invalid.json()["detail"]
+    wrong_language = client.post("/ask", json=follow_up)
+    assert wrong_language.status_code == 502
+    assert wrong_language.headers[QA_ERROR_HEADER] == "model_invalid_response"
+    assert encode_query.call_count == 1
+    assert len(client.get("/reading-history").raise_for_status().json()["entries"]) == 1

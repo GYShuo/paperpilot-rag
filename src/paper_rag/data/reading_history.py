@@ -70,3 +70,11 @@ class ReadingHistory:
                 (before, before, query.strip().casefold(), limit),
             ).fetchall()
         return [ReadingRecord(**dict(row)) for row in rows]
+
+    def get(self, entry_id: int) -> ReadingRecord | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT id, created_at, question, result_json FROM reading_history WHERE id = ?",
+                (entry_id,),
+            ).fetchone()
+        return ReadingRecord(**dict(row)) if row else None

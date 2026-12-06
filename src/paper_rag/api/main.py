@@ -30,6 +30,7 @@ from paper_rag.generation.answer_parser import (
 )
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
+from paper_rag.generation.follow_up import resolve_follow_up
 from paper_rag.generation.llm_client import (
     LLMClient,
     LLMGenerationError,
@@ -111,6 +112,7 @@ class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4096)
     paper_ids: list[str] = Field(min_length=1, max_length=8)
     save_to_history: bool = False
+    follow_up_to: int | None = Field(default=None, gt=0)
 
 
 class CitationResponse(BaseModel):
@@ -147,6 +149,11 @@ class ModelInfo(BaseModel):
     connection: Literal["loopback", "remote"]
 
 
+class FollowUpReference(BaseModel):
+    history_id: int
+    question: str
+
+
 class AskResponse(BaseModel):
     answerable: bool
     answer: str
@@ -156,6 +163,8 @@ class AskResponse(BaseModel):
     model: ModelInfo | None = None
     paper_scope: list[PaperReference] = Field(default_factory=list)
     history_id: int | None = None
+    follow_up: FollowUpReference | None = None
+    resolved_question: str | None = None
 
 
 class ReadingHistoryEntry(BaseModel):
@@ -456,6 +465,19 @@ def create_app(
     def ask(payload: AskRequest, request: Request, response: Response) -> AskResponse:
         started = perf_counter()
         paper_ids = list(dict.fromkeys(payload.paper_ids))
+        previous = None
+        previous_result = None
+        if payload.follow_up_to is not None:
+            previous = history.get(payload.follow_up_to)
+            if previous is None:
+                raise HTTPException(status_code=404, detail="找不到这条阅读记录。")
+            previous_result = AskResponse.model_validate_json(previous.result_json)
+            original_scope = [item.paper_id for item in previous_result.paper_scope]
+            if set(original_scope) != set(paper_ids):
+                raise HTTPException(
+                    status_code=409, detail="追问使用原论文范围，请恢复选择或取消追问。"
+                )
+            paper_ids = original_scope
         selected = get_papers(paper_ids)
         retrieval_question = None
         if len(selected) > 1 and (
@@ -515,7 +537,25 @@ def create_app(
         index_seconds = perf_counter() - index_start
         qa_start = perf_counter()
         client = LLMClient(config)
+        resolved_question = None
         try:
+            question = payload.question
+            if previous is not None and previous_result is not None:
+                resolved_question = resolve_follow_up(
+                    client,
+                    previous_question=previous_result.resolved_question
+                    or previous.question,
+                    previous_answer=previous_result.answer
+                    if previous_result.answerable
+                    else "",
+                    question=question,
+                )
+                if resolved_question is None:
+                    raise HTTPException(
+                        status_code=422, detail="请补充追问指的对象或指标。"
+                    )
+                question = resolved_question
+                retrieval_question = None
             if len(selected) == 1:
                 result = RAGPipeline(
                     retriever=retriever,
@@ -524,14 +564,14 @@ def create_app(
                     budget=budget,
                 ).answer(
                     paper_id=paper_ids[0],
-                    question=payload.question,
+                    question=question,
                     retrieval_question=retrieval_question,
                     cited_claims=True,
                 )
                 answer = result.answer
             else:
                 answer = compare_papers(
-                    question=payload.question,
+                    question=question,
                     retriever=library_retriever,
                     paper_titles=titles,
                     llm_client=client,
@@ -632,6 +672,12 @@ def create_app(
                 PaperReference(paper_id=record.paper_id, title=record.title)
                 for record in selected
             ],
+            follow_up=(
+                FollowUpReference(history_id=previous.id, question=previous.question)
+                if previous is not None
+                else None
+            ),
+            resolved_question=resolved_question,
         )
         if payload.save_to_history:
             # Persist library-relative links so restoring on a different port
@@ -648,6 +694,7 @@ def create_app(
             search_text = "\n".join(
                 [
                     payload.question,
+                    resolved_question or "",
                     result.answer,
                     *(paper.title for paper in result.paper_scope),
                 ]

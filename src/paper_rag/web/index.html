@@ -168,6 +168,13 @@
   }
   .composer-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .composer-foot p { color: var(--muted); font-size: 12px; }
+  .follow-up-context {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    border-bottom: 1px solid var(--line); margin-bottom: 5px; padding: 0 4px 6px;
+    color: var(--muted); font-size: 13px;
+  }
+  .follow-up-context p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .follow-up-context button { flex: none; }
   .send { color: white; background: var(--green); border: 1px solid var(--green); }
   .send:hover:not(:disabled) { background: #1e4531; }
   @media (max-width: 740px) {
@@ -255,8 +262,12 @@
 
     <div class="composer" id="composer">
       <form id="ask">
+        <div class="follow-up-context" id="follow-up-context" hidden>
+          <p id="follow-up-label" role="status"></p>
+          <button class="link-button" id="cancel-follow-up" type="button">取消追问</button>
+        </div>
         <textarea id="question" rows="2" maxlength="4096" placeholder="输入你想了解的论文问题…" aria-label="输入问题"
-          aria-describedby="scope"></textarea>
+          aria-describedby="scope follow-up-label"></textarea>
         <div class="composer-foot">
           <p id="scope">请先勾选论文</p>
           <button id="send" class="button send" type="submit" disabled>发送 ↑</button>
@@ -272,6 +283,7 @@
   const state = {
     papers: [], displayedPapers: [], selected: new Set(), loaded: false,
     listError: "", uploading: false, asking: false,
+    followUp: null,
     activeImports: new Set(), selectAfterImport: new Set(),
   };
   let importTimer;
@@ -358,13 +370,18 @@
     ).length;
     const hidden = count - displayedCount;
     get("count").value = hidden ? `已选 ${count} 篇（${hidden} 篇未显示）` : `已选 ${count} 篇`;
-    get("scope").textContent = count ? `检索范围 · ${count} 篇论文` : "请先勾选论文";
+    const followUp = state.followUp;
+    const scopeChanged = followUp && (followUp.paperIds.length !== count ||
+      followUp.paperIds.some((id) => !state.selected.has(id)));
+    get("scope").textContent = scopeChanged
+      ? "请恢复原论文范围或取消追问"
+      : count ? `检索范围 · ${count} 篇论文` : "请先勾选论文";
     get("select").textContent = get("filter").value.trim() ? "选择筛选结果" : "批量选择";
     get("select").disabled = count >= selectionLimit || !state.displayedPapers.some(
       (paper) => paper.status === "ready" && !state.selected.has(paper.paper_id),
     );
     get("clear").disabled = count === 0;
-    get("send").disabled = count === 0 || state.asking || !get("question").value.trim();
+    get("send").disabled = count === 0 || scopeChanged || state.asking || !get("question").value.trim();
     get("toggle-library").textContent = count ? `论文库 · ${count}` : "论文库";
   }
 
@@ -676,6 +693,23 @@
     node.textContent = `检索范围 · ${papers.map(({ title }) => title).join("、")}`;
   }
 
+  function setFollowUp(anchor) {
+    state.followUp = anchor;
+    get("follow-up-context").hidden = !anchor;
+    const label = get("follow-up-label");
+    label.textContent = anchor ? `追问自 · ${anchor.question}` : "";
+    label.title = anchor?.question || "";
+    syncSelection();
+  }
+
+  function showFollowUpDetails(item, question, result) {
+    if (!result.follow_up) return;
+    item.append(element("p", `追问自 · ${result.follow_up.question}`, "question-papers"));
+    if (result.resolved_question && result.resolved_question !== question) {
+      item.append(element("p", `检索问题 · ${result.resolved_question}`, "question-papers"));
+    }
+  }
+
   function downloadReading(question, result, date) {
     const claims = result.claims?.length ? result.claims.map((claim) => {
       const refs = claim.citations.map(({ evidence_id }) => `[${evidence_id}]`).join(" ");
@@ -683,9 +717,15 @@
     }).join("\n\n") : result.answerable ? result.answer : "证据不足，无法回答。";
     const lines = [
       "# 阅读记录", "", historyDate.format(date), "", "## 问题", "", question, "",
-      `检索范围 · ${result.paper_scope.map((paper) => paper.title).join("、")}`, "",
-      "## 回答", "", claims,
+      `检索范围 · ${result.paper_scope.map((paper) => paper.title).join("、")}`,
     ];
+    if (result.follow_up) {
+      lines.push("", `追问自 · ${result.follow_up.question}`);
+      if (result.resolved_question && result.resolved_question !== question) {
+        lines.push("", `检索问题 · ${result.resolved_question}`);
+      }
+    }
+    lines.push("", "## 回答", "", claims);
     if (result.citations?.length) lines.push("", "## 原文引用");
     for (const citation of result.citations || []) {
       const url = new URL(citation.location_url || citation.source_url, window.location.href);
@@ -706,16 +746,16 @@
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }
 
-  function addReadingActions(item, question, result, date, saveFailed = false) {
+  function addReadingActions(item, question, result, date, historyId) {
     const actions = element("div", "", "reading-actions");
     const stamp = element("time", historyDate.format(date));
     stamp.dateTime = date.toISOString();
     const reuse = element("button", "沿用论文", "link-button");
     reuse.type = "button";
-    const notice = element("p", saveFailed ? "这条问答未能保存，可先导出 Markdown。" : "", "feedback");
-    notice.hidden = !saveFailed;
+    const notice = element("p", historyId ? "" : "这条问答未能保存，可先导出 Markdown。", "feedback");
+    notice.hidden = Boolean(historyId);
     notice.setAttribute("role", "status");
-    reuse.addEventListener("click", () => {
+    function usePapers(asFollowUp) {
       const ids = result.paper_scope.map(({ paper_id }) => paper_id);
       const ready = new Set(state.papers.filter((paper) => paper.status === "ready").map((paper) => paper.paper_id));
       if (!ids.length || ids.some((id) => !ready.has(id))) {
@@ -727,14 +767,24 @@
       }
       state.selected = new Set(ids);
       get("filter").value = "";
+      setFollowUp(asFollowUp ? { id: historyId, question, paperIds: ids } : null);
       renderPapers();
       if (!get("history-form").hidden) toggleHistory(false);
+      if (compact.matches) showLibrary(false);
       get("question").focus();
-    });
+    }
+    reuse.addEventListener("click", () => usePapers(false));
+    actions.append(stamp, reuse);
+    if (historyId) {
+      const follow = element("button", "继续追问", "link-button");
+      follow.type = "button";
+      follow.addEventListener("click", () => usePapers(true));
+      actions.append(follow);
+    }
     const exportButton = element("button", "导出 Markdown", "link-button");
     exportButton.type = "button";
     exportButton.addEventListener("click", () => downloadReading(question, result, date));
-    actions.append(stamp, reuse, exportButton, notice);
+    actions.append(exportButton, notice);
     if (result.model) item.append(element("p", describeModel(result.model), "question-papers"));
     item.append(actions);
   }
@@ -746,9 +796,10 @@
     const scope = element("p", "", "question-papers");
     showPaperScope(scope, entry.result.paper_scope);
     question.append(scope);
+    showFollowUpDetails(question, entry.question, entry.result);
     const { item, body } = messageCard("PaperPilot", "", "assistant");
     showAnswer(item, body, entry.result);
-    addReadingActions(item, entry.question, entry.result, new Date(entry.created_at));
+    addReadingActions(item, entry.question, entry.result, new Date(entry.created_at), entry.id);
     exchange.append(question, item);
     return exchange;
   }
@@ -873,6 +924,10 @@
   });
 
   const questionInput = get("question");
+  get("cancel-follow-up").addEventListener("click", () => {
+    setFollowUp(null);
+    questionInput.focus();
+  });
   get("toggle-history").addEventListener("click", () => toggleHistory(get("history-form").hidden));
   get("history-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -900,10 +955,12 @@
     event.preventDefault();
     const question = questionInput.value.trim();
     const selectedPapers = state.papers.filter((paper) => state.selected.has(paper.paper_id));
-    if (!question || !selectedPapers.length || state.asking) return;
+    if (!question || !selectedPapers.length || get("send").disabled) return;
     const paperIds = selectedPapers.map((paper) => paper.paper_id);
+    const followUp = state.followUp;
     state.asking = true;
     questionInput.value = "";
+    setFollowUp(null);
     if (!get("history-form").hidden) toggleHistory(false);
     syncSelection();
     if (compact.matches) showLibrary(false);
@@ -916,7 +973,7 @@
       const result = await request("/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, paper_ids: paperIds, save_to_history: true }),
+        body: JSON.stringify({ question, paper_ids: paperIds, save_to_history: true, follow_up_to: followUp?.id }),
       });
       if (result.history_id) {
         liveHistoryIds.add(result.history_id);
@@ -925,15 +982,19 @@
         }
       }
       showPaperScope(scope, result.paper_scope);
+      showFollowUpDetails(questionItem, question, result);
       showAnswer(item, body, result);
-      addReadingActions(item, question, result, new Date(), !result.history_id);
+      addReadingActions(item, question, result, new Date(), result.history_id);
       if (result.model) {
         showModel(result.model);
       }
     } catch (error) {
       body.textContent = `提问失败。${error.message}`;
       body.classList.add("error");
-      if (!questionInput.value.trim()) questionInput.value = question;
+      if (!questionInput.value.trim() && !state.followUp) {
+        questionInput.value = question;
+        if (followUp) setFollowUp(followUp);
+      }
     } finally {
       state.asking = false;
       syncSelection();
