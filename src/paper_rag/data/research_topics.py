@@ -20,6 +20,30 @@ class TopicListItem:
     paper_count: int
 
 
+def ensure_topic_history_schema(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS research_topics (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            text TEXT NOT NULL DEFAULT '',
+            version INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS research_topic_history (
+            entry_id INTEGER PRIMARY KEY,
+            topic_id INTEGER NOT NULL REFERENCES research_topics (id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS history_by_topic ON research_topic_history (topic_id, entry_id)"
+    )
+
+
 class ResearchTopics:
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
@@ -30,16 +54,7 @@ class ResearchTopics:
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS research_topics (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    text TEXT NOT NULL DEFAULT '',
-                    version INTEGER NOT NULL DEFAULT 0
-                )
-                """
-            )
+            ensure_topic_history_schema(connection)
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS research_topic_papers (

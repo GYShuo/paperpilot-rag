@@ -1049,10 +1049,19 @@ def test_reading_history_is_opt_in_searchable_and_restored(
     assert client.get("/reading-history").json() == {"entries": [], "next_before": None}
     first = client.post("/ask", json={**payload, "save_to_history": True}).json()
     assert first["history_id"] is not None
+    topic = client.post("/topics", json={"title": "用户实验"}).raise_for_status().json()
+    topic_id = topic["id"]
+    scoped = {**payload, "topic_id": topic_id, "save_to_history": True}
+    calls = complete.call_count
+    assert client.post("/ask", json=scoped).status_code == 409
+    assert complete.call_count == calls
+    client.put(
+        f"/topics/{topic_id}/papers", json={"paper_ids": [paper_id]}
+    ).raise_for_status()
     assert (
         client.post(
             "/ask",
-            json={**payload, "question": "Who enrolled?", "save_to_history": True},
+            json={**scoped, "question": "Who enrolled?"},
         )
         .raise_for_status()
         .json()["history_id"]
@@ -1061,6 +1070,20 @@ def test_reading_history_is_opt_in_searchable_and_restored(
 
     recent = client.get("/reading-history?limit=1").raise_for_status().json()
     assert recent["entries"][0]["question"] == "Who enrolled?"
+    assert recent["entries"][0]["result"]["topic"] == {
+        "id": topic_id,
+        "title": "用户实验",
+    }
+    assert (
+        client.get(f"/reading-history?topic_id={topic_id}").json()["entries"]
+        == recent["entries"]
+    )
+    assert (
+        client.get(f"/reading-history?topic_id={topic_id}&q=participated").json()[
+            "entries"
+        ]
+        == []
+    )
     older = (
         client.get(f"/reading-history?before={recent['next_before']}")
         .raise_for_status()
@@ -1087,6 +1110,9 @@ def test_reading_history_is_opt_in_searchable_and_restored(
     with TestClient(
         create_app(process_imports=False), base_url="http://other-workbench:8002"
     ) as recovered:
+        path = f"/reading-history?topic_id={topic_id}"
+        [topic_entry] = recovered.get(path).raise_for_status().json()["entries"]
+        assert topic_entry["question"] == "Who enrolled?"
         [entry] = (
             recovered.get("/reading-history?q=participated")
             .raise_for_status()
@@ -1098,6 +1124,18 @@ def test_reading_history_is_opt_in_searchable_and_restored(
         [citation] = entry["result"]["citations"]
         assert citation["source_url"] == f"/papers/{paper_id}/pdf#page=2"
         assert recovered.get(citation["source_url"]).content == pdf
+        recovered.put(
+            f"/topics/{topic_id}",
+            json={"title": "改名后的专题", "text": "", "version": 0},
+        ).raise_for_status()
+        [renamed] = recovered.get(path).raise_for_status().json()["entries"]
+        assert renamed["result"]["topic"]["title"] == "改名后的专题"
+        assert recovered.delete(f"/topics/{topic_id}").status_code == 204
+        assert recovered.get(path).status_code == 404
+        global_entries = (
+            recovered.get("/reading-history").raise_for_status().json()["entries"]
+        )
+        assert len(global_entries) == 2 and global_entries[0]["result"]["topic"] is None
 
 
 def test_follow_up_resolves_a_saved_question_and_retrieves_fresh_evidence(workspace):
@@ -1133,9 +1171,19 @@ def test_follow_up_resolves_a_saved_question_and_retrieves_fresh_evidence(worksp
         model_response(question=standalone),
         amount,
     ]
+    topic = (
+        client.post("/topics", json={"title": "样本与报酬"}).raise_for_status().json()
+    )
+    topic_id = topic["id"]
+    client.put(
+        f"/topics/{topic_id}/papers", json={"paper_ids": [first]}
+    ).raise_for_status()
     selection = {"paper_ids": [first], "save_to_history": True}
     initial = (
-        client.post("/ask", json={**selection, "question": initial_question})
+        client.post(
+            "/ask",
+            json={**selection, "question": initial_question, "topic_id": topic_id},
+        )
         .raise_for_status()
         .json()
     )
@@ -1147,9 +1195,18 @@ def test_follow_up_resolves_a_saved_question_and_retrieves_fresh_evidence(worksp
     assert missing.status_code == 404
     extra = client.post("/ask", json={**payload, "paper_ids": [first, second]})
     assert extra.status_code == 409
+    other = client.post("/topics", json={"title": "独立专题"}).raise_for_status().json()
+    client.put(
+        f"/topics/{other['id']}/papers", json={"paper_ids": [first]}
+    ).raise_for_status()
+    assert (
+        client.post("/ask", json={**payload, "topic_id": other["id"]}).status_code
+        == 409
+    )
     assert complete.call_count == 1
     answer = client.post("/ask", json=payload).raise_for_status().json()
     assert answer["follow_up"] == {"history_id": parent, "question": initial_question}
+    assert answer["topic"] == {"id": topic_id, "title": "样本与报酬"}
     assert answer["resolved_question"] == standalone
     assert (
         answer["claims"][0]["citations"][0]["quote"] == "Each participant received $12."
@@ -1185,6 +1242,21 @@ def test_follow_up_resolves_a_saved_question_and_retrieves_fresh_evidence(worksp
         client.get("/reading-history?limit=1").raise_for_status().json()["entries"][0]
     )
     assert history["result"]["follow_up"] == following["follow_up"]
+    scoped_history = (
+        client.get(f"/reading-history?topic_id={topic_id}&limit=2")
+        .raise_for_status()
+        .json()
+    )
+    assert [entry["id"] for entry in scoped_history["entries"]] == [
+        following["history_id"],
+        answer["history_id"],
+    ]
+    assert scoped_history["next_before"] == answer["history_id"]
+    client.delete(f"/topics/{topic_id}/papers/{first}").raise_for_status()
+    assert client.post("/ask", json=payload).status_code == 409
+    assert (
+        len(client.get(f"/reading-history?topic_id={topic_id}").json()["entries"]) == 3
+    )
 
 
 def test_follow_up_rejects_an_unresolved_reference_or_language_change(workspace):

@@ -118,6 +118,7 @@ class AskRequest(BaseModel):
     paper_ids: list[str] = Field(min_length=1, max_length=8)
     save_to_history: bool = False
     follow_up_to: int | None = Field(default=None, gt=0)
+    topic_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
 class CitationResponse(BaseModel):
@@ -159,6 +160,11 @@ class FollowUpReference(BaseModel):
     question: str
 
 
+class TopicReference(BaseModel):
+    id: int
+    title: str
+
+
 class AskResponse(BaseModel):
     answerable: bool
     answer: str
@@ -169,6 +175,7 @@ class AskResponse(BaseModel):
     paper_scope: list[PaperReference] = Field(default_factory=list)
     history_id: int | None = None
     follow_up: FollowUpReference | None = None
+    topic: TopicReference | None = None
     resolved_question: str | None = None
 
 
@@ -693,15 +700,29 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=40)] = 12,
         before: Annotated[int | None, Query(gt=0)] = None,
         q: Annotated[str, Query(max_length=120)] = "",
+        topic_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
     ) -> ReadingHistoryPage:
-        records = history.list_recent(limit=limit + 1, before=before, query=q)
+        if topic_id is not None and topics.get(topic_id) is None:
+            raise HTTPException(status_code=404, detail="找不到这个研究专题。")
+        records = history.list_recent(
+            limit=limit + 1, before=before, query=q, topic_id=topic_id
+        )
         response.headers["Cache-Control"] = "no-store"
         entries = [
             ReadingHistoryEntry(
                 id=record.id,
                 created_at=record.created_at,
                 question=record.question,
-                result=AskResponse.model_validate_json(record.result_json),
+                result=AskResponse.model_validate_json(record.result_json).model_copy(
+                    update={
+                        "topic": TopicReference(
+                            id=record.topic_id, title=record.topic_title
+                        )
+                        if record.topic_id is not None
+                        and record.topic_title is not None
+                        else None
+                    }
+                ),
             )
             for record in records[:limit]
         ]
@@ -714,6 +735,8 @@ def create_app(
     def ask(payload: AskRequest, request: Request, response: Response) -> AskResponse:
         started = perf_counter()
         paper_ids = list(dict.fromkeys(payload.paper_ids))
+        topic_id = payload.topic_id
+        topic_ref = None
         previous = None
         previous_result = None
         if payload.follow_up_to is not None:
@@ -721,12 +744,27 @@ def create_app(
             if previous is None:
                 raise HTTPException(status_code=404, detail="找不到这条阅读记录。")
             previous_result = AskResponse.model_validate_json(previous.result_json)
+            if topic_id is not None and topic_id != previous.topic_id:
+                raise HTTPException(
+                    status_code=409, detail="追问须沿用原问答所在的专题。"
+                )
+            topic_id = previous.topic_id
             original_scope = [item.paper_id for item in previous_result.paper_scope]
             if set(original_scope) != set(paper_ids):
                 raise HTTPException(
                     status_code=409, detail="追问使用原论文范围，请恢复选择或取消追问。"
                 )
             paper_ids = original_scope
+        if topic_id is not None:
+            stored = topics.get(topic_id)
+            if stored is None:
+                raise HTTPException(status_code=404, detail="找不到这个研究专题。")
+            topic, member_ids = stored
+            if not set(paper_ids).issubset(member_ids):
+                raise HTTPException(
+                    status_code=409, detail="请从当前专题选择论文，或退出专题后提问。"
+                )
+            topic_ref = TopicReference(id=topic.id, title=topic.title)
         selected = get_papers(paper_ids)
         retrieval_question = None
         if len(selected) > 1 and (
@@ -927,6 +965,7 @@ def create_app(
                 else None
             ),
             resolved_question=resolved_question,
+            topic=topic_ref,
         )
         if payload.save_to_history:
             # Persist library-relative links so restoring on a different port
@@ -939,7 +978,9 @@ def create_app(
                 )
                 for item in citations
             ]
-            saved = result.model_copy(update={"citations": saved_citations})
+            saved = result.model_copy(
+                update={"citations": saved_citations, "topic": None}
+            )
             search_text = "\n".join(
                 [
                     payload.question,
@@ -949,9 +990,11 @@ def create_app(
                 ]
             )
             try:
-                result.history_id = history.append(
-                    payload.question, saved.model_dump_json(), search_text
+                result.history_id, linked = history.append(
+                    payload.question, saved.model_dump_json(), search_text, topic_id
                 )
+                if not linked:
+                    result.topic = None
             except SQLiteError:
                 logger.exception("Unable to save the reading history entry")
         return result

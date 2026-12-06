@@ -106,6 +106,12 @@
   }
   .history-filter input { max-width: 430px; min-width: 0; }
   .history-filter button { flex: none; }
+  .topic-conversation {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px;
+    padding: 4px 24px; background: var(--soft); font-size: 13px;
+  }
+  .topic-conversation p { overflow-wrap: anywhere; }
+  #exit-topic { margin-left: auto; }
   .mobile { display: none; }
   .thread { min-height: 0; flex: 1; overflow: auto; padding: 20px clamp(14px, 5vw, 56px); }
   .welcome {
@@ -156,7 +162,7 @@
   .source-actions { display: flex; flex-wrap: wrap; gap: 6px 14px; }
   .bookmark-control { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
   .bookmark-control button { font-size: 13px; }
-  .reading-mode :is(#thread, #composer, #history-form, #toggle-history, #model-status) {
+  .reading-mode :is(#thread, #composer, #history-form, #toggle-history, #model-status, #topic-conversation) {
     display: none;
   }
   .notebook { min-height: 0; flex: 1; overflow: auto; padding: 24px clamp(14px, 5vw, 56px); }
@@ -255,7 +261,7 @@
     .room-head .model-status { grid-area: model; }
     #toggle-history, #close-notebook { grid-area: action; margin-left: 0; }
     .notebook { padding-top: 17px; }
-    .history-filter { padding-inline: 14px; }
+    .history-filter, .topic-conversation { padding-inline: 14px; }
     .thread { padding-top: 14px; }
     .welcome img { width: min(165px, 60%); }
   }
@@ -378,6 +384,7 @@
             <h4 id="topic-papers-title" tabindex="-1">专题论文</h4>
             <div class="source-actions topic-paper-actions">
               <button id="topic-ask" class="link-button" type="button" hidden>用专题论文提问</button>
+              <button id="topic-history" class="link-button" type="button">查看专题问答</button>
               <p id="topic-scope" class="feedback"></p>
             </div>
             <details id="topic-picker" class="topic-picker">
@@ -398,6 +405,11 @@
         </div>
       </div>
     </section>
+    <div class="topic-conversation" id="topic-conversation" hidden>
+      <p id="topic-conversation-title"></p>
+      <button id="open-current-topic" class="link-button" type="button">返回专题</button>
+      <button id="exit-topic" class="link-button" type="button">退出专题问答</button>
+    </div>
     <form class="history-filter" id="history-form" role="search" aria-label="查找阅读历史" hidden>
       <input class="search" id="history-query" type="search" maxlength="120"
         placeholder="按问题、回答或论文标题查找" aria-label="按问题、回答或论文标题查找">
@@ -449,7 +461,7 @@
   const state = {
     papers: [], displayedPapers: [], selected: new Set(), loaded: false,
     listError: "", uploading: false, asking: false,
-    followUp: null,
+    followUp: null, askTopic: null,
     activeImports: new Set(), selectAfterImport: new Set(),
   };
   let importTimer;
@@ -1414,6 +1426,7 @@
       editor.saved = saved;
       editor.review = null;
       editor.notice = sameTopicContent(editor, saved) ? "已保存" : "";
+      if (state.askTopic?.id === saved.id) setTopicConversation({ id: saved.id, title: saved.title });
     } catch (error) {
       editor.notice = `保存失败。${error.message}`;
       if (error.status === 409) {
@@ -1435,16 +1448,31 @@
     event.preventDefault();
     if (topicSession?.papers) void changeTopicPapers(topicSession);
   });
-  get("topic-ask").addEventListener("click", () => {
+  function openTopicConversation(historyOpen) {
     if (!topicSession?.papers) return;
     const ready = topicReadyPapers(topicSession);
-    if (!ready.length || ready.length > selectionLimit) return;
-    state.selected = new Set(ready.map(({ paper_id }) => paper_id));
+    if (!historyOpen && (!ready.length || ready.length > selectionLimit)) return;
+    state.selected = new Set(ready.length <= selectionLimit ? ready.map(({ paper_id }) => paper_id) : []);
+    setTopicConversation(topicSession.editor.saved);
     setFollowUp(null);
     renderPapers();
     setReadingPanel(null);
-    if (!get("history-form").hidden) toggleHistory(false);
-    get("question").focus();
+    toggleHistory(historyOpen);
+    if (!historyOpen) get("question").focus();
+  }
+  get("topic-ask").addEventListener("click", () => openTopicConversation(false));
+  get("topic-history").addEventListener("click", () => openTopicConversation(true));
+  get("open-current-topic").addEventListener("click", () => {
+    notebookState = null;
+    setReadingPanel("topics");
+    void showTopic(state.askTopic.id);
+  });
+  get("exit-topic").addEventListener("click", () => {
+    setTopicConversation(null);
+    setFollowUp(null);
+    const historyOpen = !get("history-form").hidden;
+    toggleHistory(historyOpen);
+    if (!historyOpen) get("question").focus();
   });
   get("delete-topic").addEventListener("click", async (event) => {
     const session = topicSession;
@@ -1454,6 +1482,11 @@
     try {
       await request(session.url, { method: "DELETE" });
       topicEditors.delete(session.id);
+      if (state.askTopic?.id === session.id) {
+        setTopicConversation(null);
+        setFollowUp(null);
+        toggleHistory(false);
+      }
       if (topicSession === session && readingPanel === "topics") void showTopicList();
     } catch (error) {
       if (topicSession === session) get("topic-edit-message").textContent = `删除失败。${error.message}`;
@@ -1466,6 +1499,19 @@
     node.textContent = `检索范围 · ${papers.map(({ title }) => title).join("、")}`;
   }
 
+  function syncLiveQuestions() {
+    for (const message of get("messages").children) {
+      message.hidden = Boolean(state.askTopic && message.dataset.topicId !== String(state.askTopic.id));
+    }
+  }
+
+  function setTopicConversation(topic) {
+    state.askTopic = topic ? { id: topic.id, title: topic.title } : null;
+    get("topic-conversation").hidden = !topic;
+    get("topic-conversation-title").textContent = topic ? `专题 · ${topic.title}` : "";
+    syncLiveQuestions();
+  }
+
   function setFollowUp(anchor) {
     state.followUp = anchor;
     get("follow-up-context").hidden = !anchor;
@@ -1476,6 +1522,9 @@
   }
 
   function showFollowUpDetails(item, question, result) {
+    if (result.topic) {
+      item.append(element("p", `专题 · ${result.topic.title}`, "question-papers"));
+    }
     if (!result.follow_up) return;
     item.append(element("p", `追问自 · ${result.follow_up.question}`, "question-papers"));
     if (result.resolved_question && result.resolved_question !== question) {
@@ -1492,6 +1541,7 @@
       "# 阅读记录", "", historyDate.format(date), "", "## 问题", "", question, "",
       `检索范围 · ${result.paper_scope.map((paper) => paper.title).join("、")}`,
     ];
+    if (result.topic) lines.push("", `专题 · ${result.topic.title}`);
     if (result.follow_up) {
       lines.push("", `追问自 · ${result.follow_up.question}`);
       if (result.resolved_question && result.resolved_question !== question) {
@@ -1540,9 +1590,10 @@
       }
       state.selected = new Set(ids);
       get("filter").value = "";
+      if (asFollowUp) setTopicConversation(result.topic);
       setFollowUp(asFollowUp ? { id: historyId, question, paperIds: ids } : null);
       renderPapers();
-      if (!get("history-form").hidden) toggleHistory(false);
+      if (asFollowUp || !get("history-form").hidden) toggleHistory(false);
       if (compact.matches) showLibrary(false);
       get("question").focus();
     }
@@ -1587,6 +1638,7 @@
     const searching = !get("history-form").hidden;
     const params = new URLSearchParams({ q: readingQuery });
     if (older) params.set("before", readingBefore);
+    if (state.askTopic) params.set("topic_id", state.askTopic.id);
     retry.hidden = true;
     more.disabled = true;
     status.hidden = false;
@@ -1606,14 +1658,16 @@
       readingBefore = page.next_before;
       more.hidden = !readingBefore;
       status.hidden = !searching || list.childElementCount > 0;
-      status.textContent = readingQuery ? "没有找到匹配的阅读记录。" : "还没有阅读记录。";
-      get("welcome").hidden = searching || list.childElementCount > 0 || get("messages").childElementCount > 0;
+      status.textContent = readingQuery ? "没有找到匹配的阅读记录。" :
+        state.askTopic ? "这个专题还没有问答。" : "还没有阅读记录。";
+      const hasLive = Boolean(get("messages").querySelector(":scope > :not([hidden])"));
+      get("welcome").hidden = searching || Boolean(state.askTopic) || list.childElementCount > 0 || hasLive;
       if (older) thread.scrollTop += thread.scrollHeight - scrollHeight;
       else if (searching) thread.scrollTop = 0;
-      else if (list.lastElementChild && !get("messages").childElementCount) scrollTo(list.lastElementChild);
+      else if (list.lastElementChild && !hasLive) scrollTo(list.lastElementChild);
     } catch (error) {
       if (requestId !== readingRequest) return;
-      status.textContent = "阅读记录加载失败。";
+      status.textContent = `阅读记录加载失败。${error.message}`;
       status.classList.add("error");
       retry.hidden = false;
       retry.onclick = () => loadReadingHistory({ older });
@@ -1629,7 +1683,7 @@
     get("messages").hidden = open;
     get("welcome").hidden = true;
     toggle.setAttribute("aria-expanded", String(open));
-    toggle.textContent = open ? "返回问答" : "查找历史";
+    toggle.textContent = open ? "返回问答" : state.askTopic ? "查找专题历史" : "查找历史";
     readingQuery = "";
     get("history-query").value = "";
     if (open) {
@@ -1731,6 +1785,7 @@
     if (!question || !selectedPapers.length || get("send").disabled) return;
     const paperIds = selectedPapers.map((paper) => paper.paper_id);
     const followUp = state.followUp;
+    const askTopic = state.askTopic;
     state.asking = true;
     questionInput.value = "";
     setFollowUp(null);
@@ -1742,17 +1797,28 @@
     showPaperScope(scope, selectedPapers);
     questionItem.append(scope);
     const { item, body } = message("PaperPilot", `正在检索 ${paperIds.length} 篇论文…`, "assistant");
+    for (const node of [questionItem, item]) node.dataset.topicId = askTopic?.id ?? "";
     try {
       const result = await request("/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, paper_ids: paperIds, save_to_history: true, follow_up_to: followUp?.id }),
+        body: JSON.stringify({
+          question, paper_ids: paperIds, save_to_history: true,
+          follow_up_to: followUp?.id, topic_id: askTopic?.id,
+        }),
       });
       if (result.history_id) {
         liveHistoryIds.add(result.history_id);
         if (get("history-form").hidden) {
           get("saved-messages").querySelector(`[data-reading-id="${result.history_id}"]`)?.remove();
         }
+      }
+      for (const node of [questionItem, item]) node.dataset.topicId = result.topic?.id ?? "";
+      if (askTopic && result.history_id && !result.topic && state.askTopic?.id === askTopic.id) {
+        setTopicConversation(null);
+        toggleHistory(false);
+      } else {
+        syncLiveQuestions();
       }
       showPaperScope(scope, result.paper_scope);
       showFollowUpDetails(questionItem, question, result);
@@ -1764,7 +1830,7 @@
     } catch (error) {
       body.textContent = `提问失败。${error.message}`;
       body.classList.add("error");
-      if (!questionInput.value.trim() && !state.followUp) {
+      if (!questionInput.value.trim() && !state.followUp && state.askTopic?.id === askTopic?.id) {
         questionInput.value = question;
         if (followUp) setFollowUp(followUp);
       }
