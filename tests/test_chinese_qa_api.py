@@ -214,6 +214,13 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(
     assert duplicate["id"] == saved["id"]
     assert client.get(notebook).json()["bookmarks"] == [saved]
 
+    topic = (
+        client.post("/topics", json={"title": "论文筛选证据"}).raise_for_status().json()
+    )
+    topic_path = f"/topics/{topic['id']}"
+    client.put(
+        f"{topic_path}/papers", json={"paper_ids": [paper_id]}
+    ).raise_for_status()
     client.post(f"/papers/{paper_id}/archive").raise_for_status()
     backup = tmp_path / "notebook-backup"
     restored = tmp_path / "notebook-restored"
@@ -238,6 +245,11 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(
         assert "> Fold: Dev | NOINFO: 112" in exported.text
         assert f"http://testserver{location}" in exported.text
         assert str(tmp_path) not in exported.text
+        topic_export = recovered.get(f"{topic_path}.md").raise_for_status()
+        assert "# 论文筛选证据" in topic_export.text
+        assert "复查开发集的标注。" in topic_export.text
+        assert question["question"] in topic_export.text
+        assert f"http://testserver{location}" in topic_export.text
         delete = f"/papers/{paper_id}/bookmarks/{saved['id']}"
         assert recovered.delete(delete).status_code == 204
         assert recovered.get(notebook).json()["bookmarks"] == []
@@ -268,6 +280,74 @@ def test_notebook_rejects_a_stale_save_and_keeps_papers_separate(workspace):
             "/papers/unknown/notebook", json={"text": "未知", "version": 0}
         ).status_code
         == 404
+    )
+    complete.assert_not_called()
+
+
+def test_empty_library_topic_can_be_deleted(workspace):
+    client, _, _ = workspace
+    topic = client.post("/topics", json={"title": "待读专题"}).raise_for_status().json()
+    assert client.delete(f"/topics/{topic['id']}").status_code == 204
+
+
+def test_topics_organize_live_paper_notes_and_keep_edits_independent(workspace):
+    client, _, complete = workspace
+    first, _ = upload_pdf(client, "Study A", FIRST_EVIDENCE)
+    second, _ = upload_pdf(client, "Study B", SECOND_EVIDENCE)
+    other, _ = upload_pdf(client, "Study C", "The unrelated pilot enrolled 10 people.")
+    assert client.get("/topics").raise_for_status().json() == []
+    assert client.post("/topics", json={"title": "  "}).status_code == 422
+    topic = (
+        client.post("/topics", json={"title": "  实验样本比较  "})
+        .raise_for_status()
+        .json()
+    )
+    assert topic["title"] == "实验样本比较"
+    path = f"/topics/{topic['id']}"
+    source = {"paper_ids": [first, second, first]}
+    for _ in range(2):
+        result = client.put(f"{path}/papers", json=source).raise_for_status().json()
+        assert {paper["paper_id"] for paper in result["papers"]} == {first, second}
+    assert (
+        client.put(f"{path}/papers", json={"paper_ids": [other, "unknown"]}).status_code
+        == 404
+    )
+    assert client.get("/topics").json()[0]["paper_count"] == 2
+
+    edit = {"title": "样本与实验设计", "text": "核对两篇的招募条件。", "version": 0}
+    assert client.put(path, json=edit).raise_for_status().json()["version"] == 1
+    assert client.put(path, json={**edit, "text": "旧草稿"}).status_code == 409
+    for paper_id, note in [
+        (first, "样本 28 人"),
+        (second, "样本 16 人"),
+        (other, "其他笔记"),
+    ]:
+        client.put(
+            f"/papers/{paper_id}/notebook", json={"text": note, "version": 0}
+        ).raise_for_status()
+    client.post(f"/papers/{second}/archive").raise_for_status()
+    topic = client.get(path).raise_for_status().json()
+    assert {paper["paper_id"]: paper["status"] for paper in topic["papers"]} == {
+        first: "ready",
+        second: "archived",
+    }
+    exported = client.get(f"{path}.md").raise_for_status()
+    assert exported.headers["content-disposition"].startswith("attachment;")
+    assert "样本与实验设计" in exported.text
+    assert "核对两篇的招募条件。" in exported.text
+    assert "样本 28 人" in exported.text and "样本 16 人" in exported.text
+    assert "其他笔记" not in exported.text
+
+    for _ in range(2):
+        assert client.delete(f"{path}/papers/{second}").status_code == 204
+    assert "样本 16 人" not in client.get(f"{path}.md").raise_for_status().text
+    assert client.delete(path).status_code == 204
+    assert client.get(path).status_code == 404
+    assert (
+        client.get(f"/papers/{second}/notebook").json()["note"]["text"] == "样本 16 人"
+    )
+    assert (
+        client.get(f"/papers/{first}/notebook").json()["note"]["text"] == "样本 28 人"
     )
     complete.assert_not_called()
 

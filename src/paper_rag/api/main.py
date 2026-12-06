@@ -16,8 +16,9 @@ from typing import Annotated, Literal
 from urllib.parse import urljoin, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, HTMLResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from paper_rag.api.pdf_location import parse_page_region, render_pdf_location
 from paper_rag.api.uploads import store_pdf
@@ -26,6 +27,7 @@ from paper_rag.data.paper_library import PaperLibrary, PaperRecord
 from paper_rag.data.paper_notes import PaperNote, PaperNotes, SavedCitation
 from paper_rag.data.pdf_parser import PaperPDFError
 from paper_rag.data.reading_history import ReadingHistory
+from paper_rag.data.research_topics import ResearchTopic, ResearchTopics, TopicListItem
 from paper_rag.data.storage import storage_paths
 from paper_rag.generation.answer_parser import (
     AnswerValidationError,
@@ -200,6 +202,32 @@ class NotebookResponse(BaseModel):
     next_before: int | None = None
 
 
+class TopicCreate(BaseModel):
+    title: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)
+    ]
+
+
+class TopicEdit(TopicCreate):
+    text: Annotated[str, Field(max_length=20000)]
+    version: Annotated[int, Field(ge=0, le=2**63 - 1)]
+
+
+class TopicPapers(BaseModel):
+    paper_ids: list[str] = Field(min_length=1, max_length=200)
+
+
+class TopicResponse(BaseModel):
+    id: int
+    title: str
+    text: str
+    version: int
+    papers: list[PaperResponse]
+
+
+TopicID = Annotated[int, PathParam(gt=0, le=2**63 - 1)]
+
+
 def bookmark_response(item: SavedCitation) -> BookmarkResponse:
     return BookmarkResponse(
         id=item.id,
@@ -211,6 +239,21 @@ def bookmark_response(item: SavedCitation) -> BookmarkResponse:
 
 def markdown_quote(text: str) -> str:
     return "\n".join(f"> {escape(line, quote=False)}" for line in text.splitlines())
+
+
+def markdown_title(text: str) -> str:
+    return escape(" ".join(text.split()), quote=False)
+
+
+def markdown_attachment(sections: list[str], filename: str) -> Response:
+    return Response(
+        "\n\n".join(sections) + "\n",
+        media_type="text/markdown",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
+    )
 
 
 def model_info(config: LLMConfig) -> ModelInfo:
@@ -250,6 +293,7 @@ def create_app(
     jobs = ImportJobs(db_path)
     history = ReadingHistory(db_path)
     notes = PaperNotes(db_path)
+    topics = ResearchTopics(db_path)
     staging_lock = Lock()
     import_lock = Lock()
     embedder_init_lock = Lock()
@@ -373,18 +417,17 @@ def create_app(
             next_before=bookmarks[limit - 1].id if len(bookmarks) > limit else None,
         )
 
-    @app.get("/papers/{paper_id}/notebook.md")
-    def export_notebook(paper_id: str, request: Request) -> Response:
-        paper = get_papers([paper_id])[0]
-        note, bookmarks = notes.read_notebook(paper_id)
-        title = escape(" ".join(paper.title.split()), quote=False)
-        original = request.url_for("get_paper_pdf", paper_id=paper_id)
+    def notebook_markdown(
+        paper: PaperRecord, request: Request, heading: str
+    ) -> list[str]:
+        note, bookmarks = notes.read_notebook(paper.paper_id)
+        original = request.url_for("get_paper_pdf", paper_id=paper.paper_id)
         sections = [
-            f"# {title}",
+            f"{heading} {markdown_title(paper.title)}",
             f"[打开论文原文](<{original}>)",
-            "## 阅读笔记",
+            f"{heading}# 阅读笔记",
             note.text or "暂无笔记。",
-            "## 收藏引用",
+            f"{heading}# 收藏引用",
         ]
         if not bookmarks:
             sections.append("暂无收藏。")
@@ -405,13 +448,13 @@ def create_app(
                     f"来源问题\n\n{markdown_quote(item.question)}",
                 ]
             )
-        return Response(
-            "\n\n".join(sections) + "\n",
-            media_type="text/markdown",
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Disposition": f'attachment; filename="paperpilot-{paper.sha256[:12]}.md"',
-            },
+        return sections
+
+    @app.get("/papers/{paper_id}/notebook.md")
+    def export_notebook(paper_id: str, request: Request) -> Response:
+        paper = get_papers([paper_id])[0]
+        return markdown_attachment(
+            notebook_markdown(paper, request, "#"), f"paperpilot-{paper.sha256[:12]}.md"
         )
 
     @app.put("/papers/{paper_id}/notebook")
@@ -426,6 +469,76 @@ def create_app(
     def delete_bookmark(paper_id: str, bookmark_id: int) -> None:
         get_papers([paper_id])
         notes.remove_bookmark(paper_id, bookmark_id)
+
+    def topic_sources(topic_id: int) -> tuple[ResearchTopic, list[PaperRecord]]:
+        stored = topics.get(topic_id)
+        if stored is None:
+            raise HTTPException(status_code=404, detail="找不到这个研究专题。")
+        topic, paper_ids = stored
+        papers = sorted(get_papers(paper_ids), key=lambda paper: paper.title.casefold())
+        return topic, papers
+
+    def topic_response(
+        topic: ResearchTopic, papers: list[PaperRecord]
+    ) -> TopicResponse:
+        return TopicResponse(
+            id=topic.id,
+            title=topic.title,
+            text=topic.text,
+            version=topic.version,
+            papers=[paper_response(paper) for paper in papers],
+        )
+
+    @app.get("/topics")
+    def list_topics(response: Response) -> list[TopicListItem]:
+        response.headers["Cache-Control"] = "no-store"
+        return topics.list_topics()
+
+    @app.post("/topics", status_code=201)
+    def create_topic(payload: TopicCreate) -> TopicResponse:
+        return topic_response(topics.create(payload.title), [])
+
+    @app.get("/topics/{topic_id}.md")
+    def export_topic(topic_id: TopicID, request: Request) -> Response:
+        topic, papers = topic_sources(topic_id)
+        sections = [
+            f"# {markdown_title(topic.title)}",
+            "## 研究小结",
+            topic.text or "暂无小结。",
+        ]
+        for paper in papers:
+            sections.extend(notebook_markdown(paper, request, "##"))
+        return markdown_attachment(sections, f"paperpilot-topic-{topic_id}.md")
+
+    @app.get("/topics/{topic_id}")
+    def read_topic(topic_id: TopicID, response: Response) -> TopicResponse:
+        response.headers["Cache-Control"] = "no-store"
+        return topic_response(*topic_sources(topic_id))
+
+    @app.put("/topics/{topic_id}")
+    def update_topic(topic_id: TopicID, payload: TopicEdit) -> ResearchTopic:
+        result = topics.update(topic_id, payload.title, payload.text, payload.version)
+        if result is None:
+            topic_sources(topic_id)
+            raise HTTPException(status_code=409, detail="专题已在别处更新。")
+        return result
+
+    @app.put("/topics/{topic_id}/papers")
+    def add_topic_papers(topic_id: TopicID, payload: TopicPapers) -> TopicResponse:
+        get_papers(payload.paper_ids)
+        if not topics.add_papers(topic_id, payload.paper_ids):
+            raise HTTPException(status_code=404, detail="找不到这个研究专题。")
+        return topic_response(*topic_sources(topic_id))
+
+    @app.delete("/topics/{topic_id}/papers/{paper_id}", status_code=204)
+    def remove_topic_paper(topic_id: TopicID, paper_id: str) -> None:
+        topic_sources(topic_id)
+        topics.remove_paper(topic_id, paper_id)
+
+    @app.delete("/topics/{topic_id}", status_code=204)
+    def delete_topic(topic_id: TopicID) -> None:
+        if not topics.delete(topic_id):
+            raise HTTPException(status_code=404, detail="找不到这个研究专题。")
 
     @app.post("/papers/{paper_id}/archive")
     def archive_paper(paper_id: str) -> PaperResponse:
