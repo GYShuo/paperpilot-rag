@@ -37,6 +37,7 @@ from paper_rag.data.research_topics import (
 from paper_rag.data.storage import storage_paths
 from paper_rag.generation.answer_parser import (
     AnswerValidationError,
+    CalculationStep,
     NumericEvidenceError,
 )
 from paper_rag.generation.config import LLMConfig
@@ -184,6 +185,8 @@ class AskResponse(BaseModel):
     follow_up: FollowUpReference | None = None
     topic: TopicReference | None = None
     resolved_question: str | None = None
+    calculations: list[CalculationStep] = Field(default_factory=list)
+    comparison_note: str | None = None
 
 
 class ReadingHistoryEntry(BaseModel):
@@ -1043,6 +1046,8 @@ def create_app(
             ),
             resolved_question=resolved_question,
             topic=topic_ref,
+            calculations=list(answer.calculations),
+            comparison_note=answer.comparison_note,
         )
         if payload.save_to_history:
             # Persist library-relative links so restoring on a different port

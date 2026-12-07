@@ -120,6 +120,30 @@
       ]
     },
     {
+      "id": "compare-payment-arithmetic",
+      "category": "comparison",
+      "papers": ["nepr", "mrc"],
+      "question": "两篇论文每位参与者的报酬相差多少美元？第一篇是第二篇的多少倍？",
+      "reference_answer": "差值为 |12 − 8| = 4 美元。第一篇是第二篇的 12 ÷ 8 = 1.5 倍。",
+      "answer_patterns": ["\\|12\\s*−\\s*8\\|\\s*=\\s*4\\s*美元", "12\\s*÷\\s*8\\s*=\\s*1\\.5\\s*倍"],
+      "evidence": [
+        {"paper": "nepr", "page": 6, "quote": "advertisements offering $12 for participation"},
+        {"paper": "mrc", "page": 7, "quote": "pay them 8 US dollars"}
+      ]
+    },
+    {
+      "id": "compare-participants-arithmetic",
+      "category": "comparison",
+      "papers": ["nepr", "mrc"],
+      "question": "两篇论文的用户实验实际参加的总人数相差多少人？第一篇是第二篇的多少倍？",
+      "reference_answer": "差值为 |28 − 28| = 0 人。第一篇是第二篇的 28 ÷ 28 = 1 倍。",
+      "answer_patterns": ["\\|28\\s*−\\s*28\\|\\s*=\\s*0\\s*人", "28\\s*÷\\s*28\\s*=\\s*1\\s*倍"],
+      "evidence": [
+        {"paper": "nepr", "page": 6, "quote": "A total of 28 participants (male : female = 14 : 14) attended the exper- iment."},
+        {"paper": "mrc", "page": 7, "quote": "A total of 28 people (male:female = 19 : 9) participated in the ex- periment."}
+      ]
+    },
+    {
       "id": "missing-log-digest",
       "category": "unanswerable",
       "papers": ["nepr"],

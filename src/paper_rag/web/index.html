@@ -925,7 +925,7 @@
     }
     const missing = result.missing_papers?.map((paper) => paper.title).join("、");
     const answer = result.answerable === false
-      ? (missing ? `以下论文缺少可用于对比的证据：${missing}。` : "已选论文中的证据不足，无法回答这个问题。")
+      ? result.comparison_note || (missing ? `以下论文缺少可用于对比的证据：${missing}。` : "已选论文中的证据不足，无法回答这个问题。")
       : result.answer || "服务未返回答案。";
     for (const part of answer.split(/(\[E\d+\])/g)) {
       const id = part.slice(1, -1);
@@ -1648,7 +1648,7 @@
     const claims = result.claims?.length ? result.claims.map((claim) => {
       const refs = claim.citations.map(({ evidence_id }) => `[${evidence_id}]`).join(" ");
       return `${claim.text} ${refs}`;
-    }).join("\n\n") : result.answerable ? result.answer : "证据不足，无法回答。";
+    }).join("\n\n") : result.answerable ? result.answer : result.comparison_note || "证据不足，无法回答。";
     const lines = [
       "# 阅读记录", "", historyDate.format(date), "", "## 问题", "", question, "",
       `检索范围 · ${result.paper_scope.map((paper) => paper.title).join("、")}`,
@@ -1934,8 +1934,13 @@
       }
       showPaperScope(scope, result.paper_scope);
       showFollowUpDetails(questionItem, question, result);
+      const thread = get("thread");
+      const showCalculation = result.calculations?.length && !readingPanel &&
+        get("history-form").hidden && !item.hidden &&
+        thread.scrollHeight - thread.scrollTop - thread.clientHeight < 24;
       showAnswer(item, body, result, result.history_id);
       addReadingActions(item, question, result, new Date(), result.history_id);
+      if (showCalculation) scrollTo(item);
       if (result.model) {
         showModel(result.model);
       }

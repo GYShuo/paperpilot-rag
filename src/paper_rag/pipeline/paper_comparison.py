@@ -12,6 +12,10 @@ from paper_rag.generation.answer_parser import (
     parse_answer,
     parse_claims,
 )
+from paper_rag.generation.comparison_arithmetic import (
+    parse_arithmetic,
+    requested_arithmetic,
+)
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import LLMClient
 from paper_rag.generation.prompt_builder import (
@@ -19,7 +23,7 @@ from paper_rag.generation.prompt_builder import (
     prepare_prompt,
     requests_table_evidence,
 )
-from paper_rag.generation.query_translation import english_retrieval_query
+from paper_rag.generation.query_translation import contains_han, english_retrieval_query
 from paper_rag.pipeline.question_scope import comparison_search_question
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.retrieval.paper_retriever import PaperRetriever
@@ -53,6 +57,15 @@ def compare_papers(
         raise ValueError("The comparison index has no embeddings.")
     if budget.max_completion_tokens != llm_client.config.max_completion_tokens:
         raise ValueError("Context budget and LLM completion token limits must match.")
+
+    operations = requested_arithmetic(question) if cited_claims else ()
+    if operations and len(required_papers) != 2:
+        note = (
+            "请选两篇论文，写明要比较的同一指标。"
+            if contains_han(question)
+            else "Select two papers and specify the same measure to compare."
+        )
+        return ValidatedAnswer("unanswerable", False, (), comparison_note=note)
 
     search_question = comparison_search_question(question, list(paper_titles.values()))
     query = english_retrieval_query(search_question, llm_client, comparison=True)
@@ -88,6 +101,7 @@ def compare_papers(
             paper_titles=paper_titles,
             cited_claims=cited_claims,
             prioritize_numeric_evidence=prioritize_numeric_evidence,
+            comparison_operands=bool(operations),
         )
 
     prepared = prepare_comparison(candidates)
@@ -110,6 +124,10 @@ def compare_papers(
         } == required_papers
 
     generation = llm_client.generate_json(prepared.messages)
+    if operations:
+        return parse_arithmetic(
+            generation.data, packed, tuple(paper_titles), operations, question
+        )
     parse = parse_claims if cited_claims else parse_answer
     local_claims = cited_claims and llm_client.config.api_mode == "mlx"
     try:

@@ -659,6 +659,103 @@ def test_comparison_ranks_matching_evidence_from_each_paper_first(workspace):
     encode_query.assert_called_once_with(ENGLISH_QUERY)
 
 
+@pytest.mark.parametrize(
+    ("first_value", "second_value", "answerable"),
+    [("$12", "8 US dollars", True), ("12", "8", True), ("$12", "18 US dollars", False)],
+)
+def test_cross_paper_arithmetic_uses_exact_quoted_operands(
+    workspace, first_value, second_value, answerable
+):
+    client, _, complete = workspace
+    first_quote = "We offered $12 per participant."
+    second_quote = "Each participant was paid 8 US dollars."
+    first, _ = upload_pdf(client, "Study A", first_quote)
+    second, _ = upload_pdf(client, "Study B", second_quote)
+    complete.side_effect = [
+        model_response(query="How much was each participant paid?"),
+        model_response(
+            metric="每位参与者的报酬",
+            operands=[
+                {"evidence_id": "E1", "quote": first_quote, "value": first_value},
+                {"evidence_id": "E2", "quote": second_quote, "value": second_value},
+            ],
+        ),
+    ]
+    result = (
+        client.post(
+            "/ask",
+            json={
+                "question": "两篇论文每位参与者的报酬相差多少美元？第一篇是第二篇的多少倍？",
+                "paper_ids": [first, second],
+                "save_to_history": True,
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert result["answerable"] is answerable
+    if answerable:
+        assert [
+            (step["operation"], step["value"]) for step in result["calculations"]
+        ] == [
+            ("difference", "4"),
+            ("ratio", "1.5"),
+        ]
+        assert "|12 − 8| = 4" in result["answer"]
+        assert "12 ÷ 8 = 1.5" in result["answer"]
+        assert [c["paper_id"] for c in result["citations"]] == [first, second]
+        assert [c["quote"] for c in result["claims"][0]["citations"]] == [
+            first_quote,
+            second_quote,
+        ]
+        [stored] = client.get("/reading-history").raise_for_status().json()["entries"]
+        assert stored["result"]["calculations"] == result["calculations"]
+    else:
+        assert result["calculations"] == []
+        assert result["comparison_note"]
+
+
+@pytest.mark.parametrize(
+    ("first_value", "second_value", "question", "expected"),
+    [
+        ("95%", "90%", "两篇准确率的差值是多少？", ("5", "个百分点", False)),
+        ("12%", "8%", "第二篇是第一篇的多少倍？", ("0.66666667", "倍", True)),
+        ("12%", "0%", "第一篇是第二篇的多少倍？", None),
+        ("12 seconds", "8 minutes", "两篇研究的持续时间相差多少？", None),
+    ],
+)
+def test_arithmetic_reports_precision_units_and_invalid_inputs(
+    workspace, first_value, second_value, question, expected
+):
+    client, _, complete = workspace
+    first_quote = f"The reported value was {first_value}."
+    second_quote = f"The reported value was {second_value}."
+    first, _ = upload_pdf(client, "Study A", first_quote)
+    second, _ = upload_pdf(client, "Study B", second_quote)
+    complete.side_effect = [
+        model_response(query="What was the reported value?"),
+        model_response(
+            metric="测量指标",
+            operands=[
+                {"evidence_id": "E1", "quote": first_quote, "value": first_value},
+                {"evidence_id": "E2", "quote": second_quote, "value": second_value},
+            ],
+        ),
+    ]
+    result = (
+        client.post("/ask", json={"question": question, "paper_ids": [first, second]})
+        .raise_for_status()
+        .json()
+    )
+    if expected is None:
+        assert not result["answerable"]
+        assert result["calculations"] == []
+        assert result["comparison_note"]
+    else:
+        [step] = result["calculations"]
+        assert (step["value"], step["unit"], step["approximate"]) == expected
+
+
 @pytest.mark.parametrize(("mode", "status"), [("mlx", 200), ("openai", 502)])
 @pytest.mark.parametrize(
     ("initial_number", "focused_miss"), [(28, False), (28, True), (41, False)]

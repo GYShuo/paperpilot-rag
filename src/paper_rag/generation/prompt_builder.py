@@ -74,6 +74,21 @@ NUMERIC_CLAIM_FORMAT = (
     'If there is insufficient exact evidence for a requested comparison, return {"claims":[]}.'
 )
 
+COMPARISON_OPERANDS = (
+    "For an arithmetic comparison, extract exactly one source quantity from each paper. "
+    "The two quantities must measure the same item, statistic, population and denominator "
+    "in the same unit. For example, payment per person cannot be compared with a total budget, "
+    "and an exact count cannot be compared with an estimate. "
+    "Copy a continuous original quote identifying the measure and value from each evidence block. "
+    'Return only JSON: {"metric":"requested measure in the requested language","operands":'
+    '[{"evidence_id":"E1","quote":"verbatim source quote","value":"verbatim value including unit"}]}. '
+    "For table quantities, quote the exact column label and cell value together; the value field is just "
+    "the cell content. For a ratio, order operands as numerator then denominator according to the question. "
+    "If no direction is given, use the paper order in the evidence. "
+    "Do not perform arithmetic or generate an answer. If scope, units, or values are incompatible or "
+    'missing, return {"metric":"","operands":[]}.'
+)
+
 
 COMPARISON_INSTRUCTIONS = (
     "\nCompare the selected papers using the title attached to each evidence block. "
@@ -151,6 +166,7 @@ def prepare_prompt(
     paper_titles: Mapping[str, str] | None = None,
     cited_claims: bool = False,
     prioritize_numeric_evidence: bool = False,
+    comparison_operands: bool = False,
 ) -> PreparedPrompt:
     """Prepare evidence and messages under a local request token estimate."""
 
@@ -164,7 +180,9 @@ def prepare_prompt(
 
     chinese = contains_han(question)
     language = "Simplified Chinese" if chinese else "English"
-    if cited_claims:
+    if comparison_operands:
+        system_prompt = _SYSTEM_PROMPT.format(language=language) + COMPARISON_OPERANDS
+    elif cited_claims:
         claim_format = (
             NUMERIC_CLAIM_FORMAT if prioritize_numeric_evidence else CLAIM_FORMAT
         )
@@ -173,11 +191,15 @@ def prepare_prompt(
             system_prompt += _CHINESE_STYLE
     else:
         system_prompt = CHINESE_SYSTEM_PROMPT if chinese else SYSTEM_PROMPT
-    if paper_titles is not None:
+    if paper_titles is not None and not comparison_operands:
         system_prompt += COMPARISON_INSTRUCTIONS
         if cited_claims:
             system_prompt += PER_PAPER_CLAIMS
-    elif cited_claims and (table := _TABLE_NUMBER.search(question)):
+    elif (
+        paper_titles is None
+        and cited_claims
+        and (table := _TABLE_NUMBER.search(question))
+    ):
         matching = [
             result for result in ranked_results if _matches_table(result, table)
         ]

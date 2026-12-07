@@ -1,7 +1,7 @@
 import re
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
-from typing import Self
+from typing import Literal, Self
 from unicodedata import normalize
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -131,6 +131,18 @@ class CitedClaim:
     citations: tuple[CitedExcerpt, ...]
 
 
+CalculationOperation = Literal["difference", "ratio"]
+
+
+@dataclass(frozen=True)
+class CalculationStep:
+    operation: CalculationOperation
+    expression: str
+    value: str
+    unit: str
+    approximate: bool = False
+
+
 @dataclass(frozen=True)
 class ValidatedAnswer:
     """A validated response with resolved evidence references."""
@@ -140,6 +152,8 @@ class ValidatedAnswer:
     citations: tuple[EvidenceBlock, ...]
     claims: tuple[CitedClaim, ...] = ()
     missing_paper_ids: tuple[str, ...] = ()
+    calculations: tuple[CalculationStep, ...] = ()
+    comparison_note: str | None = None
 
     @property
     def citation_ids(self) -> tuple[str, ...]:

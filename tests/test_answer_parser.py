@@ -8,6 +8,10 @@ from paper_rag.generation.answer_parser import (
     parse_answer,
     parse_claims,
 )
+from paper_rag.generation.comparison_arithmetic import (
+    parse_arithmetic,
+    requested_arithmetic,
+)
 from paper_rag.generation.context_packer import ContextBudget, pack_context
 from paper_rag.retrieval.bm25_retriever import BM25RetrievalResult
 from paper_rag.schemas import ChunkSpan, SentenceTokenChunk
@@ -297,3 +301,121 @@ def test_table_number_and_column_label_cannot_support_a_cell_value(claim, suppor
     else:
         with pytest.raises(NumericEvidenceError):
             parse_claims(payload, context)
+
+
+@pytest.mark.parametrize(
+    ("second_row", "second_value", "supported"),
+    [
+        ("Split: Dev | Count: 100", "100", True),
+        ("Split: Test | Count: 100", "100", False),
+        ("Split: Dev | 100: 900", "100", False),
+    ],
+)
+def test_calculation_requires_matching_table_positions(
+    second_row, second_value, supported
+):
+    rows = [
+        "Table 1: Results.\nSplit: Dev | Count: 112",
+        f"Table 2: Results.\n{second_row}",
+    ]
+    rankings = []
+    paper_ids = ("paper-1", "paper-2")
+    for rank, (paper_id, row) in enumerate(zip(paper_ids, rows), start=1):
+        ranking = make_ranked(rank, row)
+        table = ranking.chunk.model_copy(update={"paper_id": paper_id, "kind": "table"})
+        rankings.append(replace(ranking, chunk=table))
+    packed = pack_context(
+        rankings,
+        count_words,
+        ContextBudget(),
+        paper_titles={"paper-1": "First paper", "paper-2": "Second paper"},
+    )
+    payload = {
+        "metric": "开发集数量",
+        "operands": [
+            {"evidence_id": "E1", "quote": "Count: 112", "value": "112"},
+            {"evidence_id": "E2", "quote": second_row, "value": second_value},
+        ],
+    }
+    result = parse_arithmetic(
+        payload, packed, paper_ids, ("difference",), "两篇相差多少？"
+    )
+    assert result.answerable is supported
+    if supported:
+        assert result.calculations[0].expression == "|112 − 100| = 12"
+        assert [excerpt.quote for excerpt in result.claims[0].citations] == rows
+    else:
+        assert result.calculations == ()
+
+
+def test_arithmetic_requests_leave_measurement_definitions_and_separate_ratios_alone():
+    assert requested_arithmetic("两篇论文如何定义差值？") == ()
+    assert requested_arithmetic("请分别给出两篇论文的男女比例。") == ()
+    assert requested_arithmetic("请计算两篇论文实验报酬的差值与比例。") == (
+        "difference",
+        "ratio",
+    )
+
+
+def test_calculation_keeps_the_original_quote_when_a_pdf_word_wraps():
+    first = "A total of 28 participants attended the exper- iment."
+    second = "A total of 28 people participated in the ex- periment."
+    ranking = make_ranked(2, second)
+    paper_ids = ("paper-1", "paper-2")
+    packed = pack_context(
+        [
+            make_ranked(1, first),
+            replace(
+                ranking, chunk=ranking.chunk.model_copy(update={"paper_id": "paper-2"})
+            ),
+        ],
+        count_words,
+        ContextBudget(),
+        paper_titles={"paper-1": "First paper", "paper-2": "Second paper"},
+    )
+    payload = {
+        "metric": "实际参与人数",
+        "operands": [
+            {
+                "evidence_id": "E1",
+                "quote": first.replace("exper- iment", "experiment"),
+                "value": "28",
+            },
+            {
+                "evidence_id": "E2",
+                "quote": second.replace("ex- periment", "experiment"),
+                "value": "28",
+            },
+        ],
+    }
+    result = parse_arithmetic(
+        payload, packed, paper_ids, ("difference", "ratio"), "两篇人数相差多少？"
+    )
+    assert [step.value for step in result.calculations] == ["0", "1"]
+    assert [excerpt.quote for excerpt in result.claims[0].citations] == [first, second]
+
+
+def test_arithmetic_rejects_a_quote_that_clips_a_leading_digit():
+    paper_ids = ("paper-1", "paper-2")
+    second = make_ranked(2, "We paid 18 US dollars.")
+    packed = pack_context(
+        [
+            make_ranked(1, "We paid $12."),
+            replace(
+                second, chunk=second.chunk.model_copy(update={"paper_id": "paper-2"})
+            ),
+        ],
+        count_words,
+        ContextBudget(),
+        paper_titles={"paper-1": "First paper", "paper-2": "Second paper"},
+    )
+    payload = {
+        "metric": "报酬",
+        "operands": [
+            {"evidence_id": "E1", "quote": "We paid $12.", "value": "$12"},
+            {"evidence_id": "E2", "quote": "8 US dollars", "value": "8 US dollars"},
+        ],
+    }
+    assert not parse_arithmetic(
+        payload, packed, paper_ids, ("difference",), "报酬差值是多少？"
+    ).answerable
