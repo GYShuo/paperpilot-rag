@@ -1,7 +1,7 @@
 [project]
 name = "paper-rag"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0b1"
+description = "Local research paper reading and evidence-grounded question answering"
 readme = "README.md"
 authors = [
     { name = "“shuo”", email = "shuo11@tutamail.com" }

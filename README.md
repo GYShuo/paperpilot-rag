@@ -2,6 +2,8 @@
 
 PaperPilot 是一个在本地运行的论文阅读工作台。导入具有文本层的英文 PDF 后，可以用中文或英文对单篇论文提问、对比多篇论文，并从引用跳回原文页。
 
+个人 Beta 提供独立论文库、本机 Qwen 配置和两篇样例论文的试读步骤。[个人 Beta 试用说明](docs/BETA.md)
+
 ## 快速启动
 
 在项目根目录运行以下命令。项目使用 Python 3.11 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。
