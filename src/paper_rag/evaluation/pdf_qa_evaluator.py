@@ -49,6 +49,7 @@ class Case(BaseModel):
     question: str = Field(min_length=1)
     reference_answer: str = Field(min_length=1)
     answer_patterns: list[str] = Field(default_factory=list)
+    forbidden_answer_patterns: list[str] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
 
 
@@ -121,8 +122,8 @@ def validate_references(suite: Suite, pdf_dir: Path) -> None:
         if len(papers) != len(case.papers) or not papers <= pages.keys():
             raise ValueError(f"{case.id}: invalid paper selection")
         if case.category == "unanswerable":
-            if case.evidence or case.answer_patterns:
-                raise ValueError(f"{case.id}: negative case has positive expectations")
+            if case.evidence or case.answer_patterns or case.forbidden_answer_patterns:
+                raise ValueError(f"{case.id}: negative case must use abstention checks")
             continue
         if (case.category == "single") != (len(papers) == 1):
             raise ValueError(f"{case.id}: test category conflicts with paper selection")
@@ -134,6 +135,13 @@ def validate_references(suite: Suite, pdf_dir: Path) -> None:
         if not matches_facts(case.reference_answer, expectations):
             raise ValueError(
                 f"{case.id}: a key-fact pattern misses its own reference answer"
+            )
+        if any(
+            matches_facts(case.reference_answer, [pattern])
+            for pattern in case.forbidden_answer_patterns
+        ):
+            raise ValueError(
+                f"{case.id}: an exclusion matches its own reference answer"
             )
         for item in case.evidence:
             for passage in item.passages:
@@ -164,6 +172,11 @@ def check_answer(
     checks["key_facts"] = result.answerable and matches_facts(
         answer, case.answer_patterns
     )
+    if case.forbidden_answer_patterns:
+        checks["answer_scope"] = not any(
+            matches_facts(answer, [pattern])
+            for pattern in case.forbidden_answer_patterns
+        )
     checks["citation_contract"] = (
         bool(citations)
         and len(evidence_ids) == len(citations)

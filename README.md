@@ -154,6 +154,14 @@ uv run --locked python scripts/evaluate_pdf_qa.py --revision "$(git rev-parse HE
 
 自动检查核对可答性、中文输出、关键字段与原文证据摘录。跨篇题可以为每篇论文设置 `claim_patterns`，要求对应陈述同时匹配论文标识、关键事实和该篇参考来源。自动结果覆盖题集列出的事实，其他陈述仍需复核。两篇 PDF 的结果用于观察回归，发布质量还需要独立题集验证。
 
+[实验边界题集](data/benchmarks/pdf_qa_zh_study_scope_v1.json) 复现了 NEPR 和 MRC 试读里的复合问题。它检查实测结果、局限与后续工作的出处，也用 `forbidden_answer_patterns` 捕捉已观察到的错误，例如把待验证场景写成实验结论。可用以下命令对已载入样例的本机 Beta 运行专项评测。
+
+```sh
+uv run --locked python scripts/evaluate_pdf_qa.py \
+  --suite data/benchmarks/pdf_qa_zh_study_scope_v1.json \
+  --base-url http://127.0.0.1:8025
+```
+
 可用 `--suite` 和 `--pdf-dir` 评测其他论文。仓库提供六道来自两篇 ACL Anthology 论文的独立试用题。将原文分别保存为 `QASPER.pdf` 和 `SciFact.pdf` 并导入待评测的论文库。评测器会核对 PDF 指纹和参考证据所在页。[QASPER 原文](https://aclanthology.org/2021.naacl-main.365.pdf) · [SciFact 原文](https://aclanthology.org/2020.emnlp-main.609.pdf)
 
 ```sh

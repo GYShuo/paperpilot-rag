@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "papers": {
+    "nepr": {
+      "filename": "Cant_Nobody_Stop_Me_Non-Euclidean_Portal_Reset_for_Continuous_Walking_in_Virtual_Reality.pdf",
+      "paper_id": "pdf-46a3efa1269a485b036aae4baca46aa3b8f63ab3fe60cb2ecf7023e3eae46b01"
+    },
+    "mrc": {
+      "filename": "MARR_arxiv.pdf",
+      "paper_id": "pdf-ca67c419d69642cd12b80c2cb02e3fa98b2835317ed227b3fe6413c43231114b"
+    }
+  },
+  "cases": [
+    {
+      "id": "nepr-obstacle-generalization",
+      "category": "single",
+      "papers": ["nepr"],
+      "question": "如果想把 NEPR 用到有实体障碍物的 VR 场地，论文现有的用户实验能支持什么结论？请分别说明已测出的效果、论文明确写出的场地限制，以及还需要补做什么验证。",
+      "reference_answer": "在原用户实验中，NEPR 的重置次数比 TiP 少。当前方法假设物理场地无实体障碍物。作者提出引入实时路径规划，复杂场地中的避障效果仍需验证。",
+      "answer_patterns": ["NEPR", "重置次数", "无(?:实体|物理)?障碍物|没有(?:实体|物理)?障碍物|无障碍(?:环境|空间)", "实时.{0,6}路径规划"],
+      "forbidden_answer_patterns": [
+        "(?:NEPR|该方法)\\s*在(?:有|存在)(?:实体|物理)?障碍物[^。；\\n]{0,32}(?:表现优于|能够显著减少|能有效引导|减少了重置)"
+      ],
+      "evidence": [
+        {"paper": "nepr", "page": 7, "quote": "TiP in MRbT had significantly more resets than NEPR", "claim_patterns": ["TiP|原地转身|传统.{0,8}(?:转位|重置)", "(?:减少|降低).{0,10}重置次数|重置次数.{0,18}(?:少|减少|低)|(?:少|更少|较少).{0,8}重置"]},
+        {"paper": "nepr", "page": 9, "quote": "the operating logic must be generalized beyond the current obstacle-free assumption", "claim_patterns": ["无(?:实体|物理)?障碍物|没有(?:实体|物理)?障碍物|无障碍(?:环境|空间)"]},
+        {"paper": "nepr", "page": 9, "quote": "Integrating real-time path planning will allow NEPR", "claim_patterns": ["实时.{0,6}路径规划"]}
+      ]
+    },
+    {
+      "id": "mrc-human-study-scope",
+      "category": "single",
+      "papers": ["mrc"],
+      "question": "MRC 论文在用户实验中实际测到了哪些表现？请分别说明主要结果、论文讨论的局限和作者提出的后续验证。",
+      "reference_answer": "在真人用户实验中，MRC 的平均重置次数比 R2C 和 R2G 低。作者指出，MRC 需要针对具体环境单独训练，不熟悉 RDW 的用户也难以准确执行重置。未来可以试验不同的 MARL 方法，也可以研究如何帮助用户正确转向。",
+      "answer_patterns": ["MRC", "R2C", "R2G", "重置次数", "训练|不熟悉\\s*RDW", "MARL|多智能体强化学习|帮助.{0,12}(?:重置|转向)"],
+      "forbidden_answer_patterns": [
+        "(?:^|[。；\\n])(?![^。；\\n]*(?:模拟|仿真))[^。；\\n]*(?:56\\.49\\s*%|1955\\.79|2612\\.86|(?:5\\s*[×x]\\s*5|10\\s*[×x]\\s*10|20\\s*[×x]\\s*20)\\s*(?:m²|m2|㎡|平方米))"
+      ],
+      "evidence": [
+        {"paper": "mrc", "page": 8, "quote": "MRC had a significantly lower mean number of resets than R2C and R2G", "claim_patterns": ["R2C", "R2G", "(?:减少|降低|更低|更少).{0,12}重置次数|重置次数.{0,24}(?:低|更少|减少)"]},
+        {"paper": "mrc", "page": 8, "quote": "it is necessary to train the MRC model separately for each particular environment", "claim_patterns": ["训练|不熟悉\\s*RDW"]},
+        {"paper": "mrc", "page": 8, "quote": "We propose as future work to study reset controllers", "claim_patterns": ["MARL|多智能体强化学习|帮助.{0,12}(?:重置|转向)"]}
+      ]
+    }
+  ]
+}

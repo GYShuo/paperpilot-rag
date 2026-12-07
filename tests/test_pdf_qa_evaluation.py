@@ -29,6 +29,13 @@ def test_reference_excerpts_match_bundled_pdfs(suite):
     validate_references(suite, ROOT / "paper_pdf")
 
 
+def test_study_scope_references_match_bundled_pdfs():
+    source = ROOT / "data/benchmarks/pdf_qa_zh_study_scope_v1.json"
+    validate_references(
+        Suite.model_validate_json(source.read_bytes()), ROOT / "paper_pdf"
+    )
+
+
 def mock_comparison_response(case, suite):
     statements = ["第一篇共有28人，男女比14:14。", "第二篇共有28人，男女比19:9。"]
     return {
@@ -147,6 +154,24 @@ def test_each_paper_can_use_an_equivalent_reference_passage(suite):
     assert not check_answer(case, suite.papers, AskResponse.model_validate(payload))[
         "reference_excerpts"
     ]
+
+
+@pytest.mark.parametrize("out_of_scope", [False, True])
+def test_case_exclusions_catch_an_added_unsupported_scope(suite, out_of_scope):
+    original = next(case for case in suite.cases if case.id == "compare-demographics")
+    case = original.model_copy(
+        update={"forbidden_answer_patterns": [r"真人实验共有\s*40\s*人"]}
+    )
+    payload = mock_comparison_response(case, suite)
+    if out_of_scope:
+        payload["claims"][0]["text"] += "真人实验共有 40 人。"
+        payload["answer"] = "\n".join(claim["text"] for claim in payload["claims"])
+
+    checks = check_answer(case, suite.papers, AskResponse.model_validate(payload))
+
+    assert checks["key_facts"]
+    assert checks["reference_excerpts"]
+    assert checks["answer_scope"] is not out_of_scope
 
 
 @pytest.mark.parametrize(
