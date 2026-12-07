@@ -21,6 +21,35 @@ class SavedCitation:
     created_at: str
 
 
+def ensure_notebook_schema(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS paper_notes (
+            paper_id TEXT PRIMARY KEY NOT NULL,
+            text TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS paper_bookmarks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            paper_id TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            question TEXT NOT NULL,
+            citation_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            UNIQUE (paper_id, fingerprint)
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS bookmarks_by_paper ON paper_bookmarks (paper_id, id)"
+    )
+
+
 class PaperNotes:
     """Persist notes and immutable citation snapshots in the library database."""
 
@@ -32,32 +61,7 @@ class PaperNotes:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.row_factory = sqlite3.Row
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS paper_notes (
-                    paper_id TEXT PRIMARY KEY NOT NULL,
-                    text TEXT NOT NULL,
-                    version INTEGER NOT NULL,
-                    updated_at TEXT NOT NULL
-                )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS paper_bookmarks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    paper_id TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL,
-                    question TEXT NOT NULL,
-                    citation_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    UNIQUE (paper_id, fingerprint)
-                )
-                """
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS bookmarks_by_paper ON paper_bookmarks (paper_id, id)"
-            )
+            ensure_notebook_schema(connection)
             yield connection
 
     def read_notebook(

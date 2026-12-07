@@ -3,6 +3,10 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
+from unicodedata import normalize
+
+from paper_rag.data.paper_notes import ensure_notebook_schema
 
 
 @dataclass(frozen=True)
@@ -25,6 +29,34 @@ class TopicEvidence:
     number: int
     question: str
     citation_json: str
+
+
+@dataclass(frozen=True)
+class TopicSearchMatch:
+    kind: Literal["summary", "note", "bookmark", "summary_evidence"]
+    paper_id: str | None
+    title: str
+    snippet: str
+    matched_question: bool
+    citation_json: str | None
+    number: int | None
+
+
+def _search_text(value: str) -> str:
+    return normalize("NFKC", value).casefold()
+
+
+def _search_snippet(text: str, terms: list[str]) -> str:
+    text = " ".join(text.split())
+    searchable = _search_text(text)
+    first = min(searchable.index(term) for term in terms)
+    start = max(0, min(first, len(text)) - 50)
+    if start and text[start - 1 : start + 1].isascii():
+        word_end = text.find(" ", start, min(len(text), start + 15))
+        if word_end != -1:
+            start = word_end + 1
+    end = min(len(text), start + 200)
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
 def ensure_topic_history_schema(connection: sqlite3.Connection) -> None:
@@ -174,6 +206,78 @@ class ResearchTopics:
                 (topic_id,),
             ).fetchall()
         return [TopicEvidence(**dict(row)) for row in rows]
+
+    def search(
+        self, topic_id: int, query: str, *, limit: int, offset: int
+    ) -> list[TopicSearchMatch]:
+        terms = _search_text(query).split()
+        if not terms:
+            return []
+
+        def matches(value: str) -> bool:
+            normalized = _search_text(value)
+            return all(term in normalized for term in terms)
+
+        with self._connect() as connection:
+            ensure_notebook_schema(connection)
+            connection.create_function("topic_matches", 1, matches, deterministic=True)
+            rows = connection.execute(
+                """
+                WITH attached AS (
+                    SELECT e.*
+                    FROM research_topic_evidence AS e JOIN research_topics AS t ON t.id = e.topic_id
+                    WHERE e.topic_id = :topic
+                      AND instr(t.text, '〔证据 ' || e.number || '〕') > 0
+                ),
+                matches(kind, priority, ordered_id, paper_id, title, body, question, citation_json, number) AS (
+                    SELECT 'summary', 0, id, NULL, title, text, '', NULL, NULL
+                    FROM research_topics WHERE id = :topic
+                    UNION ALL
+                    SELECT 'note', 1, n.rowid, p.paper_id, p.title, n.text, '', NULL, NULL
+                    FROM research_topic_papers AS m
+                    JOIN paper_notes AS n ON n.paper_id = m.paper_id
+                    JOIN papers AS p ON p.paper_id = m.paper_id WHERE m.topic_id = :topic
+                    UNION ALL
+                    SELECT 'summary_evidence', 2, -number, paper_id,
+                           json_extract(citation_json, '$.paper_title'),
+                           json_extract(citation_json, '$.text'), question, citation_json, number
+                    FROM attached
+                    UNION ALL
+                    SELECT 'bookmark', 3, b.id, b.paper_id,
+                           json_extract(b.citation_json, '$.paper_title'),
+                           json_extract(b.citation_json, '$.text'), b.question, b.citation_json, NULL
+                    FROM research_topic_papers AS m
+                    JOIN paper_bookmarks AS b ON b.paper_id = m.paper_id
+                    WHERE m.topic_id = :topic AND NOT EXISTS (
+                        SELECT 1 FROM attached AS e
+                        WHERE e.paper_id = b.paper_id AND e.fingerprint = b.fingerprint
+                    )
+                )
+                SELECT kind, paper_id, title, body, question, citation_json, number
+                FROM matches
+                WHERE topic_matches(body) OR topic_matches(question)
+                ORDER BY priority, ordered_id DESC
+                LIMIT :limit OFFSET :offset
+                """,
+                {"topic": topic_id, "limit": limit, "offset": offset},
+            ).fetchall()
+
+        results = []
+        for row in rows:
+            matched_question = not matches(row["body"])
+            text = row["question"] if matched_question else row["body"]
+            results.append(
+                TopicSearchMatch(
+                    kind=row["kind"],
+                    paper_id=row["paper_id"],
+                    title=row["title"],
+                    snippet=_search_snippet(text, terms),
+                    matched_question=matched_question,
+                    citation_json=row["citation_json"],
+                    number=row["number"],
+                )
+            )
+        return results
 
     def capture_evidence(
         self,

@@ -223,6 +223,12 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(
     client.put(
         f"{topic_path}/papers", json={"paper_ids": [paper_id]}
     ).raise_for_status()
+    before_attach = (
+        client.get(f"{topic_path}/search", params={"q": "NOINFO 112"})
+        .raise_for_status()
+        .json()
+    )
+    assert [item["kind"] for item in before_attach["results"]] == ["bookmark"]
     evidence = client.post(evidence_path).raise_for_status().json()
     assert evidence["number"] == 1
     assert evidence["citation"] == saved["citation"]
@@ -262,6 +268,15 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(
         assert f"开发集有 112 项{inline}。" in topic_export.text
         assert "### 小结证据" in topic_export.text
         assert recovered.get(topic_path).json()["evidence"] == [evidence]
+        search = f"{topic_path}/search"
+        [hit] = (
+            recovered.get(search, params={"q": "ＮＯＩＮＦＯ 112"})
+            .raise_for_status()
+            .json()["results"]
+        )
+        assert hit["kind"] == "summary_evidence" and hit["number"] == 1
+        assert "NOINFO: 112" in hit["snippet"]
+        assert hit["location_url"] == location
         delete = f"/papers/{paper_id}/bookmarks/{saved['id']}"
         assert recovered.delete(delete).status_code == 204
         assert recovered.get(notebook).json()["bookmarks"] == []
@@ -282,6 +297,12 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(
         assert f"开发集有 112 项{inline}。" in detached
         assert "> Fold: Dev | NOINFO: 112" in detached
         assert "复查开发集的标注。" not in detached
+        [historic] = (
+            recovered.get(search, params={"q": "development set"})
+            .raise_for_status()
+            .json()["results"]
+        )
+        assert historic["kind"] == "summary_evidence" and historic["matched_question"]
         recovered.put(
             topic_path, json={**updated, "text": "待复核〔证据 99〕", "version": 1}
         ).raise_for_status()
@@ -289,6 +310,7 @@ def test_table_citation_returns_the_indexed_row_and_pdf_page(
         assert "待复核〔证据 99〕" in without_reference
         assert "### 小结证据" not in without_reference
         assert location not in without_reference
+        assert recovered.get(search, params={"q": "NOINFO 112"}).json()["results"] == []
         recovered_history = recovered.get("/reading-history").raise_for_status().json()
         assert len(recovered_history["entries"]) == 2
 
@@ -321,9 +343,18 @@ def test_notebook_rejects_a_stale_save_and_keeps_papers_separate(workspace):
 
 
 def test_empty_library_topic_can_be_deleted(workspace):
-    client, _, _ = workspace
+    client, _, complete = workspace
     topic = client.post("/topics", json={"title": "待读专题"}).raise_for_status().json()
+    path = f"/topics/{topic['id']}"
+    assert client.get(
+        f"{path}/search", params={"q": "试用"}
+    ).raise_for_status().json() == {
+        "results": [],
+        "next_offset": None,
+    }
     assert client.delete(f"/topics/{topic['id']}").status_code == 204
+    assert client.get(f"{path}/search", params={"q": "试用"}).status_code == 404
+    complete.assert_not_called()
 
 
 def test_topics_organize_live_paper_notes_and_keep_edits_independent(workspace):
@@ -373,6 +404,27 @@ def test_topics_organize_live_paper_notes_and_keep_edits_independent(workspace):
     assert "核对两篇的招募条件。" in exported.text
     assert "样本 28 人" in exported.text and "样本 16 人" in exported.text
     assert "其他笔记" not in exported.text
+    search = f"{path}/search"
+    response = client.get(search, params={"q": "核对 招募"}).raise_for_status()
+    assert response.headers["cache-control"] == "no-store"
+    [hit] = response.json()["results"]
+    assert hit["kind"] == "summary" and "招募条件" in hit["snippet"]
+    first_page = (
+        client.get(search, params={"q": "样本", "limit": 1}).raise_for_status().json()
+    )
+    second_page = (
+        client.get(
+            search,
+            params={"q": "样本", "limit": 1, "offset": first_page["next_offset"]},
+        )
+        .raise_for_status()
+        .json()
+    )
+    assert {
+        item["paper_id"] for item in first_page["results"] + second_page["results"]
+    } == {first, second}
+    assert second_page["next_offset"] is None
+    assert client.get(search, params={"q": "其他笔记"}).json()["results"] == []
 
     for _ in range(2):
         assert client.delete(f"{path}/papers/{second}").status_code == 204

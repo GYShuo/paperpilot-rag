@@ -201,6 +201,15 @@
   .topic-nav { align-items: center; font-size: 13px; }
   .topic-nav .link-button { padding-inline: 0; }
   .topic-detail { display: grid; gap: 24px; }
+  .topic-search-pane { display: grid; gap: 12px; }
+  .topic-search-form { display: flex; align-items: center; gap: 8px; }
+  .topic-search-form .search { min-width: 0; max-width: 540px; }
+  .topic-search-form .button { flex: none; }
+  .topic-search-hit { display: grid; gap: 4px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .topic-search-hit h4 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+  .topic-search-snippet { overflow-wrap: anywhere; }
+  .topic-search-snippet mark { color: var(--ink); background: #f3e9bf; }
+  .topic-search-hit :is(a, button), #more-topic-search { justify-self: start; font-size: 13px; }
   #topic-edit textarea { min-height: 108px; }
   #topic-rename { display: grid; gap: 5px; }
   .topic-evidence-preview { padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; }
@@ -357,6 +366,8 @@
           <div class="source-actions topic-nav">
             <button id="topic-back" class="link-button" type="button" hidden>全部专题</button>
             <a id="topic-export" download hidden>导出 Markdown</a>
+            <button id="toggle-topic-search" class="link-button" aria-controls="topic-search"
+              aria-expanded="false" type="button" hidden>搜索专题</button>
             <button id="rename-topic" class="link-button" aria-controls="topic-rename"
               aria-expanded="false" type="button" hidden>更改名称</button>
           </div>
@@ -371,6 +382,16 @@
           </form>
           <div id="topic-list" class="topic-index" aria-label="已有专题"></div>
         </div>
+        <section id="topic-search" class="topic-search-pane" aria-label="专题搜索" hidden>
+          <form id="topic-search-form" class="topic-search-form" role="search">
+            <input id="topic-search-query" class="search" type="search" maxlength="120" required
+              placeholder="搜索已保存的小结、笔记或引文" aria-label="搜索已保存的小结、笔记或引文">
+            <button class="button" type="submit">搜索</button>
+          </form>
+          <p id="topic-search-status" class="feedback" role="status"></p>
+          <div id="topic-search-results"></div>
+          <button id="more-topic-search" class="link-button" type="button" hidden>更多结果</button>
+        </section>
         <div id="topic-detail" class="topic-detail" hidden>
           <form id="topic-edit" class="notebook-form">
             <div id="topic-rename" hidden>
@@ -1051,11 +1072,14 @@
     if (panel && compact.matches) showLibrary(false);
   }
 
-  function showNotebook(paperId, title, opener, returnToTopic = null) {
+  function showNotebook(paperId, title, opener, onReturn = null) {
     if (!noteEditors.has(paperId)) {
       noteEditors.set(paperId, { draft: "", saved: null, review: null, notice: "", saving: false });
     }
-    const session = { paperId, opener, returnToTopic, editor: noteEditors.get(paperId), before: null, loading: false };
+    const session = {
+      paperId, opener, returnToTopic: readingPanel === "topics", onReturn,
+      editor: noteEditors.get(paperId), before: null, loading: false,
+    };
     notebookState = session;
     setReadingPanel("notebook");
     get("notebook").scrollTop = 0;
@@ -1071,12 +1095,12 @@
   }
 
   get("close-notebook").addEventListener("click", () => {
-    const { opener, returnToTopic } = notebookState || {};
+    const { opener, returnToTopic, onReturn } = notebookState || {};
     notebookState = null;
     if (readingPanel === "notebook" && returnToTopic) {
       setReadingPanel("topics");
-      returnToTopic();
-      opener.focus();
+      onReturn?.();
+      (opener?.isConnected && opener.getClientRects().length ? opener : get("topics-title")).focus();
       return;
     }
     setReadingPanel(null);
@@ -1134,6 +1158,8 @@
     get("topics-title").focus();
     get("topic-back").hidden = true;
     get("topic-export").hidden = true;
+    get("toggle-topic-search").hidden = true;
+    get("topic-search").hidden = true;
     get("rename-topic").hidden = true;
     get("topic-detail").hidden = true;
     get("topic-index").hidden = false;
@@ -1247,7 +1273,10 @@
   }
 
   async function showTopic(id, created = null) {
-    const session = { id, url: `/topics/${id}`, picked: new Set(), savingPapers: false };
+    const session = {
+      id, url: `/topics/${id}`, picked: new Set(), savingPapers: false,
+      search: { query: "", next: null, request: 0 },
+    };
     topicSession = session;
     get("topics").scrollTop = 0;
     get("topics-title").textContent = "专题详情";
@@ -1255,6 +1284,8 @@
     get("topic-back").hidden = false;
     get("topic-index").hidden = true;
     get("topic-export").hidden = true;
+    get("toggle-topic-search").hidden = true;
+    get("topic-search").hidden = true;
     get("rename-topic").hidden = true;
     get("topic-detail").hidden = true;
     const status = get("topic-message");
@@ -1271,10 +1302,14 @@
         applyTopicVersion(session.editor, topic);
       }
       session.papers = topic.papers;
-      get("topic-detail").hidden = false;
       get("topic-export").href = `${session.url}.md`;
       get("topic-export").hidden = false;
-      get("rename-topic").hidden = false;
+      get("toggle-topic-search").hidden = false;
+      get("topic-search-query").value = "";
+      get("topic-search-status").textContent = "";
+      get("topic-search-results").replaceChildren();
+      get("more-topic-search").hidden = true;
+      setTopicSearch(false);
       showTopicRename(session.editor.title.trim() !== session.editor.saved.title);
       get("topic-version").open = false;
       get("topic-evidence-preview").open = false;
@@ -1287,6 +1322,99 @@
       renderTopicPapers(session);
     } catch (error) {
       if (topicSession === session) status.textContent = `加载失败。${error.message}`;
+    }
+  }
+
+  function setTopicSearch(open, focus = false) {
+    const toggle = get("toggle-topic-search");
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.textContent = open ? "返回小结" : "搜索专题";
+    get("topic-search").hidden = !open;
+    get("topic-detail").hidden = open;
+    get("rename-topic").hidden = open;
+    if (focus) (open ? get("topic-search-query") : toggle).focus();
+  }
+
+  function highlightSearch(node, text, query) {
+    const terms = query.normalize("NFKC").trim().split(/\s+/)
+      .map((term) => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const pattern = new RegExp(terms.join("|"), "giu");
+    const normalized = text.normalize("NFKC");
+    const source = normalized.length === text.length ? normalized : text;
+    let offset = 0;
+    for (const match of source.matchAll(pattern)) {
+      node.append(text.slice(offset, match.index), element("mark", text.slice(match.index, match.index + match[0].length)));
+      offset = match.index + match[0].length;
+    }
+    node.append(text.slice(offset));
+  }
+
+  function topicSearchHit(hit, query) {
+    const row = element("article", "", "topic-search-hit");
+    const tags = {
+      summary: "研究小结", note: "论文笔记", bookmark: "收藏引文",
+      summary_evidence: `小结证据 ${hit.number}`,
+    };
+    const snippet = element("p", "", "topic-search-snippet");
+    highlightSearch(snippet, hit.snippet, query);
+    const tag = hit.matched_question ? `${tags[hit.kind]} · 来源问题` : tags[hit.kind];
+    if (hit.kind === "summary") {
+      row.append(element("h4", tag), snippet);
+    } else {
+      row.append(element("p", tag, "feedback"), element("h4", hit.title), snippet);
+    }
+    if (hit.page_number) {
+      const place = `第 ${hit.page_number} 页${hit.location_url ? " · 表格行" : ""}`;
+      row.append(paperPdfLink(
+        hit.paper_id, `打开原文 · ${place} ↗`, hit.page_number, hit.location_url,
+      ));
+    } else {
+      const open = element("button", hit.kind === "summary" ? "打开小结" : "打开笔记", "link-button");
+      open.type = "button";
+      open.addEventListener("click", () => {
+        if (hit.kind === "summary") {
+          setTopicSearch(false);
+          get("topic-text").focus();
+        } else {
+          showNotebook(hit.paper_id, hit.title, open);
+        }
+      });
+      row.append(open);
+    }
+    return row;
+  }
+
+  async function runTopicSearch(session, query, older = false) {
+    const search = session.search;
+    const generation = ++search.request;
+    const params = new URLSearchParams({ q: query });
+    if (older) params.set("offset", search.next);
+    const status = get("topic-search-status");
+    const results = get("topic-search-results");
+    const more = get("more-topic-search");
+    more.disabled = true;
+    if (!older) {
+      search.query = query;
+      search.next = null;
+      results.replaceChildren();
+      more.hidden = true;
+    }
+    status.textContent = "正在搜索…";
+    try {
+      const page = await request(`${session.url}/search?${params}`);
+      if (topicSession !== session || search.request !== generation) return;
+      results.append(...page.results.map((item) => topicSearchHit(item, query)));
+      search.next = page.next_offset;
+      more.hidden = search.next === null;
+      status.textContent = results.childElementCount
+        ? `已显示 ${results.childElementCount} 项结果`
+        : "没有找到匹配的小结、笔记或引文。";
+    } catch (error) {
+      if (topicSession === session && search.request === generation) {
+        status.textContent = `搜索失败。${error.message}`;
+      }
+    } finally {
+      if (topicSession === session && search.request === generation) more.disabled = false;
     }
   }
 
@@ -1478,6 +1606,15 @@
 
   get("toggle-topics").addEventListener("click", showTopicList);
   get("topic-back").addEventListener("click", showTopicList);
+  get("toggle-topic-search").addEventListener("click", () => setTopicSearch(get("topic-search").hidden, true));
+  get("topic-search-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const query = get("topic-search-query").value.trim();
+    if (query && topicSession?.editor) void runTopicSearch(topicSession, query);
+  });
+  get("more-topic-search").addEventListener("click", () => {
+    if (topicSession?.search.next != null) void runTopicSearch(topicSession, topicSession.search.query, true);
+  });
   get("rename-topic").addEventListener("click", () => {
     const open = get("topic-rename").hidden;
     showTopicRename(open);

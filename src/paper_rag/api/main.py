@@ -249,6 +249,22 @@ class TopicResponse(BaseModel):
     evidence: list[TopicEvidenceResponse]
 
 
+class TopicSearchHit(BaseModel):
+    kind: Literal["summary", "note", "bookmark", "summary_evidence"]
+    paper_id: str | None
+    title: str
+    snippet: str
+    matched_question: bool
+    number: int | None
+    page_number: int | None = None
+    location_url: str | None = None
+
+
+class TopicSearchPage(BaseModel):
+    results: list[TopicSearchHit]
+    next_offset: int | None = None
+
+
 TopicID = Annotated[int, PathParam(gt=0, le=2**63 - 1)]
 
 
@@ -589,6 +605,41 @@ def create_app(
     def read_topic(topic_id: TopicID, response: Response) -> TopicResponse:
         response.headers["Cache-Control"] = "no-store"
         return topic_response(*topic_sources(topic_id))
+
+    @app.get("/topics/{topic_id}/search")
+    def search_topic(
+        topic_id: TopicID,
+        response: Response,
+        q: Annotated[str, Query(min_length=1, max_length=120)],
+        limit: Annotated[int, Query(ge=1, le=40)] = 16,
+        offset: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+    ) -> TopicSearchPage:
+        topic_sources(topic_id)
+        response.headers["Cache-Control"] = "no-store"
+        matches = topics.search(topic_id, q, limit=limit + 1, offset=offset)
+        hits = []
+        for match in matches[:limit]:
+            citation = (
+                CitationResponse.model_validate_json(match.citation_json)
+                if match.citation_json
+                else None
+            )
+            hits.append(
+                TopicSearchHit(
+                    kind=match.kind,
+                    paper_id=match.paper_id,
+                    title=match.title,
+                    snippet=match.snippet,
+                    matched_question=match.matched_question,
+                    number=match.number,
+                    page_number=citation.page_number if citation else None,
+                    location_url=citation.location_url if citation else None,
+                )
+            )
+        return TopicSearchPage(
+            results=hits,
+            next_offset=offset + limit if len(matches) > limit else None,
+        )
 
     @app.put("/topics/{topic_id}")
     def update_topic(topic_id: TopicID, payload: TopicEdit) -> ResearchTopic:
