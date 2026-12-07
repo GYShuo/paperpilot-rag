@@ -12,6 +12,7 @@ from paper_rag.generation.answer_parser import (
     CitedClaim,
     CitedExcerpt,
     ValidatedAnswer,
+    find_source_excerpt,
 )
 from paper_rag.generation.context_packer import EvidenceBlock, PackedContext
 from paper_rag.generation.query_translation import contains_han
@@ -127,16 +128,7 @@ def _original_excerpt(source: str, quote: str) -> str | None:
     if re.match(r"\d", quote):
         start += r"(?<![$＄])"
     end = _VALUE_END if re.search(r"[A-Za-z\d%％]$", quote) else ""
-    direct = re.search(start + re.escape(quote) + end, source)
-    if direct:
-        return direct[0]
-    if "- " not in source:
-        return None
-    # PDF line wraps may leave a hyphen inside a word. Match it in-place so
-    # the returned evidence keeps the original spelling and exact numbers.
-    pieces = re.split(r"(?<=[A-Za-z])(?=[a-z])", quote)
-    match = re.search(start + r"(?:- )?".join(map(re.escape, pieces)) + end, source)
-    return match[0] if match else None
+    return find_source_excerpt(source, quote, before=start, after=end)
 
 
 def _unit_in_quote(

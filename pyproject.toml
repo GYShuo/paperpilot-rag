@@ -1,6 +1,6 @@
 [project]
 name = "paper-rag"
-version = "0.2.0b1"
+version = "0.2.0b2"
 description = "Local research paper reading and evidence-grounded question answering"
 readme = "README.md"
 authors = [
@@ -42,6 +42,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 filterwarnings = [
     # SWIG extension import warnings from PyMuPDF (pymupdf/PyMuPDF#3931).
     "ignore:^builtin type (SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute$:DeprecationWarning",

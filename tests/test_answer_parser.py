@@ -220,6 +220,38 @@ def test_full_original_block_is_used_when_no_exact_quote_is_available(
     assert excerpt.precise is False
 
 
+@pytest.mark.parametrize(
+    ("original", "model_quote"),
+    [
+        (
+            "avoid dynamic obstacles in com- plex physical spaces",
+            "avoid dynamic obstacles in complex physical spaces",
+        ),
+        (
+            "Observations of unused re- gions in NEPR",
+            "Observations of unused regions in NEPR",
+        ),
+    ],
+)
+def test_claim_quote_retains_the_original_pdf_line_wrap(original, model_quote):
+    source = f"The authors discuss future work. {original}. See the discussion."
+    context = pack_context([make_ranked(1, source)], count_words, ContextBudget())
+    result = parse_claims(
+        {
+            "claims": [
+                {
+                    "text": "论文讨论了后续工作。",
+                    "citations": [{"evidence_id": "E1", "quote": model_quote}],
+                }
+            ]
+        },
+        context,
+    )
+    excerpt = result.claims[0].citations[0]
+    assert excerpt.quote == original
+    assert excerpt.precise is True
+
+
 def test_legacy_answer_keeps_resolved_sources_without_claims(packed_context):
     result = parse_claims(
         {"answer": "Adam", "answerable": True, "citations": ["E1"]}, packed_context

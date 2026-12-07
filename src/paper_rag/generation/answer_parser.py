@@ -61,6 +61,23 @@ def _source_numeric_values(
     return numeric_values(excerpt)
 
 
+def find_source_excerpt(
+    source: str, quote: str, *, before: str = "", after: str = ""
+) -> str | None:
+    """Return the source text for a quote with whitespace already collapsed."""
+    if not quote:
+        return None
+    direct = re.search(before + re.escape(quote) + after, source)
+    if direct:
+        return direct[0]
+    if "- " not in source:
+        return None
+    # A model may join words split across PDF lines. Keep the source spelling.
+    pieces = re.split(r"(?<=[A-Za-z])(?=[a-z])", quote)
+    match = re.search(before + r"(?:- )?".join(map(re.escape, pieces)) + after, source)
+    return match[0] if match else None
+
+
 class AnswerPayload(BaseModel):
     """Strict JSON response schema for evidence-grounded answers."""
 
@@ -235,8 +252,10 @@ def parse_claims(
                 if isinstance(citation, str)
                 else " ".join((citation.quote or "").split())
             )
-            precise = bool(quote) and quote in source
-            excerpts.append(CitedExcerpt(block, quote if precise else source, precise))
+            original = find_source_excerpt(source, quote)
+            excerpts.append(
+                CitedExcerpt(block, original or source, original is not None)
+            )
 
         missing = numeric_values(_TABLE_REFERENCE.sub("", claim.text))
         for excerpt in excerpts:
