@@ -395,9 +395,17 @@ def test_calculation_keeps_the_original_quote_when_a_pdf_word_wraps():
     assert [excerpt.quote for excerpt in result.claims[0].citations] == [first, second]
 
 
-def test_arithmetic_rejects_a_quote_that_clips_a_leading_digit():
+@pytest.mark.parametrize(
+    ("amount", "clipped"),
+    [
+        ("18 US dollars", "8 US dollars"),
+        ("−8 US dollars", "8 US dollars"),
+        ("１８ USD", "８ USD"),
+    ],
+)
+def test_arithmetic_rejects_a_quote_that_clips_part_of_a_number(amount, clipped):
     paper_ids = ("paper-1", "paper-2")
-    second = make_ranked(2, "We paid 18 US dollars.")
+    second = make_ranked(2, f"We paid {amount}.")
     packed = pack_context(
         [
             make_ranked(1, "We paid $12."),
@@ -413,7 +421,7 @@ def test_arithmetic_rejects_a_quote_that_clips_a_leading_digit():
         "metric": "报酬",
         "operands": [
             {"evidence_id": "E1", "quote": "We paid $12.", "value": "$12"},
-            {"evidence_id": "E2", "quote": "8 US dollars", "value": "8 US dollars"},
+            {"evidence_id": "E2", "quote": clipped, "value": clipped},
         ],
     }
     assert not parse_arithmetic(

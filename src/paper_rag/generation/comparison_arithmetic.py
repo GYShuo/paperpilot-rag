@@ -81,8 +81,8 @@ _NEARBY_UNIT = re.compile(
 _NEARBY_DOLLAR = re.compile(
     r"(?<![A-Za-z0-9_+\-])(?:U\.S\.\$|US\$|USD|\$)\s*$", re.IGNORECASE
 )
-_VALUE_START = r"(?<![A-Za-z0-9_.+\-])(?<![0-9],)"
-_VALUE_END = r"(?![A-Za-z0-9_]|\.[0-9]|,[0-9])"
+_VALUE_START = r"(?<![A-Za-z\d_.．+＋\-−－])(?<!\d[,，])"
+_VALUE_END = r"(?![A-Za-z\d_]|[.．,，]\d)"
 
 
 class _OperandPayload(BaseModel):
@@ -123,8 +123,10 @@ def _text(value: str) -> str:
 
 
 def _original_excerpt(source: str, quote: str) -> str | None:
-    start = _VALUE_START if re.match(r"[A-Za-z0-9$+−-]", quote) else ""
-    end = _VALUE_END if re.search(r"[A-Za-z0-9%]$", quote) else ""
+    start = _VALUE_START if re.match(r"[A-Za-z\d.$．＄+＋−－-]", quote) else ""
+    if re.match(r"\d", quote):
+        start += r"(?<![$＄])"
+    end = _VALUE_END if re.search(r"[A-Za-z\d%％]$", quote) else ""
     direct = re.search(start + re.escape(quote) + end, source)
     if direct:
         return direct[0]
