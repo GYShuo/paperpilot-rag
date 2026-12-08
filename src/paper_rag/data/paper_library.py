@@ -9,6 +9,11 @@ from pathlib import Path
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 from paper_rag.schemas import PaperDocument
 
+_PAPER_QUERY = """
+    SELECT papers.*, paper_reading_positions.page_number AS reading_page
+    FROM papers LEFT JOIN paper_reading_positions USING (paper_id)
+"""
+
 
 @dataclass(frozen=True)
 class PaperRecord:
@@ -19,6 +24,7 @@ class PaperRecord:
     index_dir: str
     status: str
     created_at: str
+    reading_page: int | None = None
 
 
 class PaperLibrary:
@@ -46,7 +52,22 @@ class PaperLibrary:
                     )
                     """
                 )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS paper_reading_positions (
+                        paper_id TEXT PRIMARY KEY NOT NULL REFERENCES papers (paper_id),
+                        page_number INTEGER NOT NULL CHECK (page_number >= 1)
+                    )
+                    """
+                )
                 yield connection
+
+    @staticmethod
+    def _get_paper(connection: sqlite3.Connection, paper_id: str) -> PaperRecord | None:
+        row = connection.execute(
+            _PAPER_QUERY + " WHERE papers.paper_id = ?", (paper_id,)
+        ).fetchone()
+        return PaperRecord(**dict(row)) if row else None
 
     def register_indexed_paper(
         self,
@@ -88,31 +109,41 @@ class PaperLibrary:
                     str(index_dir),
                 ),
             )
-            row = connection.execute(
-                "SELECT * FROM papers WHERE paper_id = ?", (paper.paper_id,)
-            ).fetchone()
-
-            if row is None:
+            record = self._get_paper(connection, paper.paper_id)
+            if record is None:
                 raise RuntimeError("The registered paper could not be read back.")
-
-            return PaperRecord(**dict(row))
+            return record
 
     def list_papers(self) -> list[PaperRecord]:
         """List registered papers in registration order."""
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM papers ORDER BY created_at, paper_id"
+                _PAPER_QUERY + " ORDER BY papers.created_at, papers.paper_id"
             ).fetchall()
             return [PaperRecord(**dict(row)) for row in rows]
 
     def set_archived(self, paper_id: str, archived: bool) -> PaperRecord | None:
         """Hide a paper from question answering while preserving existing sources."""
         with self._connect() as connection:
-            row = connection.execute(
-                """
-                UPDATE papers SET status = ? WHERE paper_id = ?
-                RETURNING *
-                """,
+            connection.execute(
+                "UPDATE papers SET status = ? WHERE paper_id = ?",
                 ("archived" if archived else "ready", paper_id),
-            ).fetchone()
-            return PaperRecord(**dict(row)) if row else None
+            )
+            return self._get_paper(connection, paper_id)
+
+    def set_reading_position(self, paper_id: str, page_number: int | None) -> None:
+        with self._connect() as connection:
+            if page_number is None:
+                connection.execute(
+                    "DELETE FROM paper_reading_positions WHERE paper_id = ?",
+                    (paper_id,),
+                )
+            else:
+                connection.execute(
+                    """
+                    INSERT INTO paper_reading_positions (paper_id, page_number)
+                    VALUES (?, ?)
+                    ON CONFLICT (paper_id) DO UPDATE SET page_number = excluded.page_number
+                    """,
+                    (paper_id, page_number),
+                )

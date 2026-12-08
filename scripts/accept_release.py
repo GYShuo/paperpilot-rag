@@ -381,6 +381,20 @@ def verify_topic(client: httpx.Client, proof: TopicProof) -> dict:
     }
 
 
+def verify_reading_position(
+    client: httpx.Client, paper_id: str, page_number: int
+) -> dict:
+    path = f"/papers/{paper_id}"
+    notebook = call(client, "GET", f"{path}/notebook").json()
+    library = call(client, "GET", "/papers").json()
+    paper = next(item for item in library if item["paper_id"] == paper_id)
+    require(
+        notebook.get("reading_page") == paper.get("reading_page") == page_number,
+        "The notebook and library lost the saved PDF reading page.",
+    )
+    return {"reading_page": page_number}
+
+
 def verify_release(directory: Path, report: Report, timeout: float) -> None:
     library = directory / "library"
     with ExitStack() as stack:
@@ -406,6 +420,16 @@ def verify_release(directory: Path, report: Report, timeout: float) -> None:
             )
         with report.stage("chinese_qa") as details:
             verify_qa(client, suite, report, details)
+        with report.stage("reading_position") as details:
+            reading_paper = suite.papers["mrc"].paper_id
+            reading_page = 8
+            call(
+                client,
+                "PUT",
+                f"/papers/{reading_paper}/reading-position",
+                json={"page_number": reading_page},
+            )
+            details.update(verify_reading_position(client, reading_paper, reading_page))
         with report.stage("research_topic") as details:
             proof = prepare_topic(client, suite)
             details.update(verify_topic(client, proof))
@@ -424,7 +448,11 @@ def verify_release(directory: Path, report: Report, timeout: float) -> None:
                     sha256(pdf).hexdigest() == paper.paper_id.removeprefix("pdf-"),
                     "A restored PDF differs from its original.",
                 )
-            details.update(**counts, **verify_topic(client, proof))
+            details.update(
+                **counts,
+                **verify_topic(client, proof),
+                **verify_reading_position(client, reading_paper, reading_page),
+            )
 
 
 def main() -> int:

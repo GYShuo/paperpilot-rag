@@ -16,6 +16,7 @@ from time import perf_counter
 from typing import Annotated, Literal
 from urllib.parse import urljoin, urlsplit
 
+import pymupdf
 from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, HTMLResponse
@@ -105,6 +106,7 @@ class PaperResponse(BaseModel):
     title: str
     status: str
     created_at: str
+    reading_page: int | None = Field(None, exclude_if=lambda page: page is None)
 
 
 class UploadResponse(BaseModel):
@@ -208,6 +210,10 @@ class PaperNoteUpdate(BaseModel):
     version: int = Field(ge=0)
 
 
+class ReadingPosition(BaseModel):
+    page_number: Annotated[int, Field(strict=True, ge=1)] | None
+
+
 class BookmarkResponse(BaseModel):
     id: int
     question: str
@@ -218,6 +224,7 @@ class BookmarkResponse(BaseModel):
 class NotebookResponse(BaseModel):
     note: PaperNote
     bookmarks: list[BookmarkResponse]
+    reading_page: int | None = Field(None, exclude_if=lambda page: page is None)
     next_before: int | None = None
 
 
@@ -346,7 +353,20 @@ def paper_response(record: PaperRecord) -> PaperResponse:
         title=record.title,
         status=status,
         created_at=record.created_at,
+        reading_page=record.reading_page,
     )
+
+
+def verified_pdf_data(record: PaperRecord) -> bytes:
+    try:
+        data = Path(record.pdf_path).read_bytes()
+    except (FileNotFoundError, IsADirectoryError) as exc:
+        raise HTTPException(status_code=404, detail="原文 PDF 不可用。") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="原文 PDF 无法读取。") from exc
+    if sha256(data).hexdigest() != record.sha256:
+        raise HTTPException(status_code=409, detail="原文 PDF 已变化，请重新入库。")
+    return data
 
 
 def create_app(
@@ -472,6 +492,27 @@ def create_app(
     def get_paper(paper_id: str) -> PaperResponse:
         return paper_response(get_papers([paper_id])[0])
 
+    @app.put("/papers/{paper_id}/reading-position")
+    def set_reading_position(
+        paper_id: str, position: ReadingPosition
+    ) -> ReadingPosition:
+        paper = get_papers([paper_id])[0]
+        if position.page_number is not None:
+            data = verified_pdf_data(paper)
+            try:
+                with import_lock, pymupdf.open(stream=data, filetype="pdf") as document:
+                    pages = document.page_count
+            except (RuntimeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=503, detail="无法读取 PDF 页数。"
+                ) from exc
+            if position.page_number > pages:
+                raise HTTPException(
+                    status_code=422, detail=f"这份 PDF 共有 {pages} 页。"
+                )
+        library.set_reading_position(paper_id, position.page_number)
+        return position
+
     @app.get("/papers/{paper_id}/notebook")
     def read_notebook(
         paper_id: str,
@@ -479,12 +520,13 @@ def create_app(
         limit: Annotated[int, Query(ge=1, le=40)] = 16,
         before: Annotated[int | None, Query(gt=0)] = None,
     ) -> NotebookResponse:
-        get_papers([paper_id])
+        paper = get_papers([paper_id])[0]
         note, bookmarks = notes.read_notebook(paper_id, limit=limit + 1, before=before)
         response.headers["Cache-Control"] = "no-store"
         return NotebookResponse(
             note=note,
             bookmarks=[bookmark_response(item) for item in bookmarks[:limit]],
+            reading_page=paper.reading_page,
             next_before=bookmarks[limit - 1].id if len(bookmarks) > limit else None,
         )
 
@@ -760,14 +802,7 @@ def create_app(
             region = parse_page_region(box, quad)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="表格行坐标无效。") from exc
-        try:
-            data = Path(record.pdf_path).read_bytes()
-        except (FileNotFoundError, IsADirectoryError) as exc:
-            raise HTTPException(status_code=404, detail="原文 PDF 不可用。") from exc
-        except OSError as exc:
-            raise HTTPException(status_code=503, detail="原文 PDF 无法读取。") from exc
-        if sha256(data).hexdigest() != record.sha256:
-            raise HTTPException(status_code=409, detail="原文 PDF 已变化，请重新入库。")
+        data = verified_pdf_data(record)
 
         pdf_url = request.url_for("get_paper_pdf", paper_id=paper_id).path
         try:

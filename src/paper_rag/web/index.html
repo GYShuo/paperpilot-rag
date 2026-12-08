@@ -172,6 +172,12 @@
     margin: 0; font-size: 21px; line-height: 1.38; overflow-wrap: anywhere;
   }
   .notebook-heading a { font-size: 13px; }
+  .reading-position { display: grid; gap: 7px; }
+  .reading-position label { font-weight: 650; }
+  .reading-position-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .reading-position-controls .search { width: 6rem; font-variant-numeric: tabular-nums; }
+  .reading-position-controls :is(a, .link-button) { font-size: 13px; }
+  #reading-position-message:empty { margin-top: -7px; }
   .notebook-form { display: grid; gap: 8px; }
   .notebook-form label, .bookmarks-heading { margin: 0; font-weight: 650; }
   .notebook-form textarea {
@@ -336,6 +342,17 @@
             <a id="export-notebook" download title="导出已保存的笔记和全部收藏">导出 Markdown</a>
           </div>
         </header>
+        <form class="reading-position" id="reading-position-form">
+          <label for="reading-page">PDF 阅读页码</label>
+          <div class="reading-position-controls">
+            <input class="search" id="reading-page" type="number" min="1" step="1"
+              inputmode="numeric" required disabled>
+            <button class="button" id="save-reading-page" type="submit" disabled>保存页码</button>
+            <a id="resume-reading" target="_blank" rel="noopener" hidden></a>
+            <button class="link-button" id="clear-reading-page" type="button" hidden>清除页码</button>
+          </div>
+          <p class="feedback" id="reading-position-message" role="status"></p>
+        </form>
         <form class="notebook-form" id="notebook-form">
           <label for="note-text">阅读笔记</label>
           <textarea id="note-text" maxlength="20000" rows="6" placeholder="记录这篇论文的发现或待核查的问题…" disabled></textarea>
@@ -529,6 +546,22 @@
     return link;
   }
 
+  function syncPaperPdfLink(link, paper) {
+    const page = paper.reading_page;
+    const label = page ? `继续读第 ${page} 页` : "打开原文";
+    link.textContent = `${label} ↗`;
+    link.setAttribute("aria-label", `${label}：${paper.title}`);
+    link.hash = page ? `page=${page}` : "";
+  }
+
+  function syncLibraryReadingPage(paperId, page) {
+    const paper = state.papers.find((item) => item.paper_id === paperId);
+    if (!paper) return;
+    paper.reading_page = page;
+    const link = get(`paper-source-${paperId}`);
+    if (link) syncPaperPdfLink(link, paper);
+  }
+
   async function request(path, options) {
     const response = await fetch(path, options);
     if (response.status === 204) return null;
@@ -659,8 +692,9 @@
       const entry = element("div");
       entry.append(label);
       const actions = element("div", "", "paper-actions");
-      const pdfLink = paperPdfLink(paper.paper_id, "打开原文 ↗");
-      pdfLink.setAttribute("aria-label", `打开原文：${paper.title}`);
+      const pdfLink = paperPdfLink(paper.paper_id, "");
+      pdfLink.id = `paper-source-${paper.paper_id}`;
+      syncPaperPdfLink(pdfLink, paper);
       actions.append(pdfLink);
       const notebook = element("button", "笔记", "link-button");
       notebook.type = "button";
@@ -1030,6 +1064,8 @@
     retry.hidden = true;
     status.textContent = "正在加载收藏…";
     const params = older ? `?before=${session.before}` : "";
+    const { position } = session.editor;
+    const positionRevision = position.revision;
     try {
       const page = await request(`/papers/${encodeURIComponent(session.paperId)}/notebook${params}`);
       if (notebookState !== session) return;
@@ -1044,6 +1080,16 @@
           applyNoteSnapshot(session.editor, page.note);
         }
         syncNoteEditor(session.editor, true);
+        if (!position.saving && position.revision === positionRevision) {
+          const saved = page.reading_page ?? null;
+          if (position.draft === String(position.saved ?? "")) {
+            position.draft = String(saved ?? "");
+          }
+          if (position.saved !== saved) position.notice = "";
+          position.saved = saved;
+          syncLibraryReadingPage(session.paperId, saved);
+          syncReadingPosition(session, true);
+        }
       }
       session.before = page.next_before;
       more.hidden = !session.before;
@@ -1074,7 +1120,10 @@
 
   function showNotebook(paperId, title, opener, onReturn = null) {
     if (!noteEditors.has(paperId)) {
-      noteEditors.set(paperId, { draft: "", saved: null, review: null, notice: "", saving: false });
+      noteEditors.set(paperId, {
+        draft: "", saved: null, review: null, notice: "", saving: false,
+        position: { draft: "", saved: undefined, notice: "", error: false, saving: false, revision: 0 },
+      });
     }
     const session = {
       paperId, opener, returnToTopic: readingPanel === "topics", onReturn,
@@ -1091,8 +1140,72 @@
     get("more-bookmarks").hidden = true;
     get("notebook-title").focus();
     syncNoteEditor(session.editor, true);
+    syncReadingPosition(session, true);
     void loadNotebook(session);
   }
+
+  function syncReadingPosition(session, replaceInput = false) {
+    const { position } = session.editor;
+    const input = get("reading-page");
+    if (replaceInput) input.value = position.draft;
+    input.disabled = position.saving || position.saved === undefined;
+    const page = input.valueAsNumber;
+    get("save-reading-page").disabled = input.disabled || !input.validity.valid ||
+      !Number.isSafeInteger(page) || page === position.saved;
+    const clear = get("clear-reading-page");
+    clear.hidden = !position.saved;
+    clear.disabled = position.saving;
+    const resume = get("resume-reading");
+    resume.hidden = !position.saved;
+    resume.href = paperPdfLink(session.paperId, "", position.saved).href;
+    resume.textContent = position.saved ? `继续读第 ${position.saved} 页 ↗` : "";
+    const message = get("reading-position-message");
+    message.textContent = position.notice;
+    message.classList.toggle("error", position.error);
+  }
+
+  async function saveReadingPosition(session, pageNumber) {
+    const { paperId, editor: { position } } = session;
+    position.revision++;
+    position.saving = true;
+    position.notice = "正在保存…";
+    position.error = false;
+    syncReadingPosition(session);
+    try {
+      const result = await request(`/papers/${encodeURIComponent(paperId)}/reading-position`, {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ page_number: pageNumber }),
+      });
+      position.saved = result.page_number;
+      position.draft = String(position.saved ?? "");
+      position.notice = position.saved ? `已保存第 ${position.saved} 页` : "已清除页码";
+      syncLibraryReadingPage(paperId, position.saved);
+    } catch (error) {
+      position.notice = `保存失败。${error.message}`;
+      position.error = true;
+    } finally {
+      position.saving = false;
+      if (notebookState?.editor.position === position) syncReadingPosition(notebookState, true);
+    }
+  }
+
+  get("reading-page").addEventListener("input", (event) => {
+    if (!notebookState) return;
+    const { position } = notebookState.editor;
+    position.draft = event.target.value;
+    position.notice = "";
+    syncReadingPosition(notebookState);
+  });
+  get("reading-position-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!notebookState || get("save-reading-page").disabled) return;
+    void saveReadingPosition(notebookState, get("reading-page").valueAsNumber);
+  });
+  get("clear-reading-page").addEventListener("click", () => {
+    if (notebookState && !get("clear-reading-page").disabled) {
+      void saveReadingPosition(notebookState, null);
+    }
+  });
 
   get("close-notebook").addEventListener("click", () => {
     const { opener, returnToTopic, onReturn } = notebookState || {};

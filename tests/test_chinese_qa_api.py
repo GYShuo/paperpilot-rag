@@ -99,6 +99,70 @@ def upload_pdf(client, name, evidence, *, first_page_text=None, extra_pages=()):
     return response.json()["paper"]["paper_id"], pdf
 
 
+def test_pdf_reading_page_checks_physical_pages_and_updates_only_one_paper(workspace):
+    client, _, provider = workspace
+    first, _ = upload_pdf(client, "Reading position", FIRST_EVIDENCE)
+    second, _ = upload_pdf(client, "Another paper", SECOND_EVIDENCE)
+    paper = f"/papers/{first}"
+    position = f"{paper}/reading-position"
+    assert client.get(f"{paper}/notebook").json().get("reading_page") is None
+
+    assert client.put(position, json={"page_number": 2}).raise_for_status().json() == {
+        "page_number": 2
+    }
+    pages = {
+        record["paper_id"]: record.get("reading_page")
+        for record in client.get("/papers").json()
+    }
+    assert pages == {first: 2, second: None}
+    assert client.get(f"{paper}/notebook").json()["reading_page"] == 2
+
+    for bad_page in (0, 3, 1.5, True, "1"):
+        assert client.put(position, json={"page_number": bad_page}).status_code == 422
+    assert client.get(paper).json()["reading_page"] == 2
+    assert (
+        client.put(
+            "/papers/unknown/reading-position", json={"page_number": 1}
+        ).status_code
+        == 404
+    )
+
+    assert (
+        client.put(position, json={"page_number": 1})
+        .raise_for_status()
+        .json()["page_number"]
+        == 1
+    )
+    client.put(position, json={"page_number": None}).raise_for_status()
+    client.put(position, json={"page_number": None}).raise_for_status()
+    assert "reading_page" not in client.get(paper).json()
+    provider.assert_not_called()
+
+
+def test_pdf_reading_page_survives_archive_and_restored_library(workspace, tmp_path):
+    client, _, _ = workspace
+    paper_id, _ = upload_pdf(client, "Read after restore", FIRST_EVIDENCE)
+    paper = f"/papers/{paper_id}"
+    client.put(f"{paper}/reading-position", json={"page_number": 2}).raise_for_status()
+    assert (
+        client.post(f"{paper}/archive").raise_for_status().json()["reading_page"] == 2
+    )
+    snapshot = tmp_path / "reading-backup"
+    restored = tmp_path / "reading-restored"
+    backup_library(tmp_path / "library.db", snapshot)
+    restore_library(snapshot, restored)
+
+    with TestClient(
+        create_app(restored / "paper_library.sqlite3", process_imports=False)
+    ) as recovered:
+        record = recovered.get(paper).raise_for_status().json()
+        assert record["status"] == "archived"
+        assert record["reading_page"] == 2
+        assert recovered.get(f"{paper}/notebook").json()["reading_page"] == 2
+        assert recovered.get(f"{paper}/pdf").status_code == 200
+        assert recovered.post(f"{paper}/restore").json()["reading_page"] == 2
+
+
 def model_response(**payload):
     message = SimpleNamespace(content=json.dumps(payload, ensure_ascii=False))
     return SimpleNamespace(
