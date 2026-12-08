@@ -108,6 +108,66 @@ def model_response(**payload):
     )
 
 
+@pytest.mark.parametrize("scope_supported", [True, False])
+def test_study_scope_separates_retrieval_and_merges_pdf_references(
+    workspace, scope_supported
+):
+    client, _, complete = workspace
+    measured = "The user study observed fewer resets with the portal system."
+    limitation = "The experiment excluded physical obstacles."
+    paper, _ = upload_pdf(client, "Portal study", measured, extra_pages=[limitation])
+    observed_prompts = []
+
+    def respond(**kwargs):
+        system, user = (message["content"] for message in kwargs["messages"])
+        if system.startswith("Rewrite the input question"):
+            return model_response(query="experiment excluded physical obstacles")
+        observed_prompts.append(user.split("Retrieved evidence:", 1)[0])
+        is_scope = len(observed_prompts) == 2
+        if is_scope and not scope_supported:
+            return model_response(claims=[])
+        quote = limitation if is_scope else measured
+        match = re.search(r"(?m)^\[(E\d+)\][^\n]+\n" + re.escape(quote), user)
+        assert match is not None
+        return model_response(
+            claims=[
+                {
+                    "text": "原实验没有实体障碍物。" if is_scope else "实测重置较少。",
+                    "citations": [{"evidence_id": match[1], "quote": quote}],
+                }
+            ]
+        )
+
+    complete.side_effect = respond
+    question = (
+        "如果用于有实体障碍物的场地，用户实验能支持什么？请说明实测结果和场地局限。"
+    )
+    response = client.post(
+        "/ask",
+        json={"question": question, "paper_ids": [paper], "save_to_history": True},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert len(observed_prompts) == 2
+    assert "有实体障碍物" not in observed_prompts[0]
+    assert "有实体障碍物" in observed_prompts[1]
+    assert result["answerable"] is scope_supported
+    if scope_supported:
+        assert [c["page_number"] for c in result["citations"]] == [2, 3]
+        assert [c["evidence_id"] for c in result["citations"]] == ["E1", "E2"]
+        assert result["claims"][0]["text"].startswith("实测结果")
+        assert result["claims"][1]["text"].startswith("局限与后续验证")
+        assert [c["citations"][0]["evidence_id"] for c in result["claims"]] == [
+            "E1",
+            "E2",
+        ]
+    else:
+        assert result["citations"] == []
+    history = client.get("/reading-history").json()["entries"]
+    assert [entry["question"] for entry in history] == [question]
+    assert history[0]["result"]["claims"] == result["claims"]
+
+
 def test_table_citation_returns_the_indexed_row_and_pdf_page(
     workspace, tmp_path, monkeypatch
 ):

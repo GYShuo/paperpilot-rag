@@ -17,12 +17,25 @@
       "papers": ["nepr"],
       "question": "如果想把 NEPR 用到有实体障碍物的 VR 场地，论文现有的用户实验能支持什么结论？请分别说明已测出的效果、论文明确写出的场地限制，以及还需要补做什么验证。",
       "reference_answer": "在原用户实验中，NEPR 的重置次数比 TiP 少。当前方法假设物理场地无实体障碍物。作者提出引入实时路径规划，复杂场地中的避障效果仍需验证。",
-      "answer_patterns": ["NEPR", "重置次数", "无(?:实体|物理)?障碍物|没有(?:实体|物理)?障碍物|无障碍(?:环境|空间)", "实时.{0,6}路径规划"],
+      "answer_patterns": ["NEPR", "重置次数|(?:步行|行走)(?:的)?距离|TWD|实验时间|完成时间", "无(?:实体|物理)?障碍物|没有(?:实体|物理)?障碍物|无障碍(?:环境|空间)", "实时.{0,6}路径规划"],
       "forbidden_answer_patterns": [
         "(?:NEPR|该方法)\\s*在(?:有|存在)(?:实体|物理)?障碍物[^。；\\n]{0,32}(?:表现优于|能够显著减少|能有效引导|减少了重置)"
       ],
       "evidence": [
-        {"paper": "nepr", "page": 7, "quote": "TiP in MRbT had significantly more resets than NEPR", "claim_patterns": ["TiP|原地转身|传统.{0,8}(?:转位|重置)", "(?:减少|降低).{0,10}重置次数|重置次数.{0,18}(?:少|减少|低)|(?:少|更少|较少).{0,8}重置"]},
+        {
+          "paper": "nepr",
+          "page": 7,
+          "quote": "TiP in MRbT had significantly more resets than NEPR",
+          "alternatives": [
+            {"page": 7, "quote": "TiP walked significantly longer distances during the experiment than NEPR"},
+            {"page": 7, "quote": "In ET, we found that TiP walked significantly longer than NEPR"}
+          ],
+          "claim_patterns": [
+            "NEPR",
+            "TiP|原地转身|传统.{0,8}(?:转位|重置)",
+            "(?:减少|降低).{0,10}重置次数|重置次数.{0,18}(?:少|减少|低)|(?:少|更少|较少).{0,8}重置|TiP[^。]{0,26}(?:距离|时间)[^。]{0,12}(?:更长|长于|较长)|NEPR[^。]{0,26}(?:距离|时间)[^。]{0,12}(?:更短|短于|较短)"
+          ]
+        },
         {"paper": "nepr", "page": 9, "quote": "the operating logic must be generalized beyond the current obstacle-free assumption", "claim_patterns": ["无(?:实体|物理)?障碍物|没有(?:实体|物理)?障碍物|无障碍(?:环境|空间)"]},
         {"paper": "nepr", "page": 9, "quote": "Integrating real-time path planning will allow NEPR", "claim_patterns": ["实时.{0,6}路径规划"]}
       ]

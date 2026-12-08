@@ -54,6 +54,7 @@ from paper_rag.pipeline.paper_comparison import compare_papers
 from paper_rag.pipeline.paper_importer import import_paper_pdf
 from paper_rag.pipeline.question_scope import exact_title_focus
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
+from paper_rag.pipeline.study_scope import answer_study_scope
 from paper_rag.retrieval.embedder import TextEmbedder
 from paper_rag.retrieval.library_retriever import load_library_retriever
 from paper_rag.retrieval.paper_retriever import PaperRetriever
@@ -975,18 +976,20 @@ def create_app(
                 question = resolved_question
                 retrieval_question = None
             if len(selected) == 1:
-                result = RAGPipeline(
+                pipeline = RAGPipeline(
                     retriever=retriever,
                     llm_client=client,
                     count_tokens=counter.count,
                     budget=budget,
-                ).answer(
-                    paper_id=paper_ids[0],
-                    question=question,
-                    retrieval_question=retrieval_question,
-                    cited_claims=True,
                 )
-                answer = result.answer
+                answer = answer_study_scope(pipeline, paper_ids[0], question)
+                if answer is None:
+                    answer = pipeline.answer(
+                        paper_id=paper_ids[0],
+                        question=question,
+                        retrieval_question=retrieval_question,
+                        cited_claims=True,
+                    ).answer
             else:
                 answer = compare_papers(
                     question=question,

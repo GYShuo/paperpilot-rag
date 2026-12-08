@@ -142,6 +142,10 @@ class RAGPipeline:
         *,
         cited_claims: bool = False,
         retrieval_question: str | None = None,
+        select_evidence: Callable[
+            [tuple[RankedChunkLike, ...]], tuple[RankedChunkLike, ...]
+        ]
+        | None = None,
     ) -> RAGResult:
         """Answer a question using retrieved evidence from one paper."""
 
@@ -168,6 +172,8 @@ class RAGPipeline:
 
         if self.retriever.split == "library":
             ranked_results = prioritize_lexical_match(ranked_results)
+        if select_evidence is not None:
+            ranked_results = select_evidence(ranked_results)
         prepared = prepare_prompt(
             question=question,
             ranked_results=ranked_results,

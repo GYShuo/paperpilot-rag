@@ -8,6 +8,7 @@ from paper_rag.generation.answer_parser import AnswerValidationError
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import GenerationResult, LLMGenerationError
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
+from paper_rag.pipeline.study_evidence import measured_results, study_limitations
 from paper_rag.retrieval.bm25_retriever import BM25RetrievalResult, BM25Retriever
 from paper_rag.retrieval.hybrid_retriever import HybridRetriever
 from paper_rag.retrieval.paper_retriever import PaperRetriever
@@ -352,6 +353,63 @@ def test_hybrid_context_keeps_the_top_lexical_match_for_uploaded_pdfs(
     assert [block.chunk.chunk_id for block in packed.selected] == expected
     assert [block.evidence_id for block in packed.selected] == ["E1", "E2"]
     assert packed.token_count <= packed.budget
+
+
+@pytest.mark.parametrize("numbered", [True, False])
+def test_study_evidence_stops_at_the_next_experiment_on_the_same_page(numbered):
+    results_heading = "4.2.2 Result of User Study" if numbered else "User Study Results"
+    simulation_heading = (
+        "5 SIMULATION EVALUATION" if numbered else "Simulation Evaluation"
+    )
+    methods = make_chunk(
+        "methods",
+        "p1",
+        f"{results_heading}\n\nParticipants completed the trial.",
+    )
+    results = make_chunk(
+        "results",
+        "p1",
+        f"The treatment reduced resets.\n\n{simulation_heading}\n\nSimulators ran overnight.",
+    ).model_copy(update={"section_index": 1})
+    limits = make_chunk(
+        "limits",
+        "p1",
+        "The simulated condition improved.\n\nOur approach has some limitations.\n\n"
+        "We propose as future work to evaluate more settings.",
+    ).model_copy(update={"section_index": 2})
+    ranked = tuple(
+        BM25RetrievalResult(index, 1.0, chunk)
+        for index, chunk in enumerate((results, limits, methods), 1)
+    )
+
+    excerpts = measured_results(ranked, human_study=True)
+    assert [hit.chunk.text for hit in excerpts] == [
+        "The treatment reduced resets.",
+        methods.text,
+    ]
+    assert excerpts[0].chunk.section_index == 1
+    assert [hit.rank for hit in excerpts] == [1, 2]
+    assert study_limitations(ranked)[0].chunk.text == (
+        "Our approach has some limitations.\n\nWe propose as future work to evaluate more settings."
+    )
+
+
+def test_measured_results_prefers_a_results_section_after_study_design():
+    chunks = [
+        make_chunk("design", "p1", "4 USER STUDY\n\nWe predict fewer resets."),
+        make_chunk("results", "p1", "5 RESULTS\n\nParticipants needed fewer resets."),
+        make_chunk("discussion", "p1", "6 DISCUSSION\n\nThis approach has tradeoffs."),
+    ]
+    ranked = tuple(
+        BM25RetrievalResult(
+            index + 1, 1.0, chunk.model_copy(update={"section_index": index})
+        )
+        for index, chunk in enumerate(chunks)
+    )
+
+    assert [
+        hit.chunk.chunk_id for hit in measured_results(ranked, human_study=True)
+    ] == ["results"]
 
 
 def test_pipeline_accepts_valid_abstention(

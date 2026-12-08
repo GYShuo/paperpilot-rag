@@ -1,6 +1,6 @@
 [project]
 name = "paper-rag"
-version = "0.2.0b2"
+version = "0.2.0b3"
 description = "Local research paper reading and evidence-grounded question answering"
 readme = "README.md"
 authors = [
