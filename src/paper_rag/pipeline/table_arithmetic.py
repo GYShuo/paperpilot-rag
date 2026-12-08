@@ -1,5 +1,6 @@
 import re
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from unicodedata import normalize
 
@@ -19,7 +20,7 @@ from paper_rag.schemas import SentenceTokenChunk
 _SUBTABLE = re.compile(r"(?:子表|\bsub[ -]?table)\s*(\d+)", re.IGNORECASE)
 _CATEGORY = re.compile(
     r"methods?|models?|systems?|algorithms?|datasets?|conditions?|groups?|splits?|"
-    r"categor(?:y|ies)|types?|tasks?|classes|labels?|方法|模型|算法|数据集|条件|组别|类型|任务|类别"
+    r"categor(?:y|ies)|types?|tasks?|classes|labels?|inputs?|方法|模型|算法|数据集|条件|组别|类型|任务|类别|输入"
 )
 _STATISTIC = re.compile(r"result|statistic|summary|结果|统计量")
 _STATISTIC_NAME = re.compile(
@@ -71,6 +72,19 @@ def _mentions(question: str, names: tuple[str, ...]) -> list[re.Match[str]]:
     return matches
 
 
+def _label_hits(
+    question: str, aliases: Iterable[tuple[str, ...]]
+) -> tuple[list[re.Match[str]], ...]:
+    groups = [_mentions(question, names) for names in aliases]
+    longest: dict[int, int] = {}
+    for hits in groups:
+        for hit in hits:
+            longest[hit.start()] = max(longest.get(hit.start(), 0), hit.end())
+    return tuple(
+        [hit for hit in hits if hit.end() == longest[hit.start()]] for hits in groups
+    )
+
+
 def _read_rows(
     chunks: list[SentenceTokenChunk], table: tuple[bool, str], subtable: str
 ) -> list[_Row]:
@@ -113,12 +127,19 @@ def _column_mentions(rows: list[_Row], question: str) -> dict[str, tuple[str, ..
         for column in row.cells
     }
     counts = Counter(map(_key, leaves.values()))
-    named = {}
-    for column, leaf in leaves.items():
-        aliases = (column, leaf) if counts[_key(leaf)] == 1 else (column,)
-        if _mentions(question, aliases):
-            named[column] = aliases
-    return named
+    aliases_by_column = {
+        column: (column, leaf) if counts[_key(leaf)] == 1 else (column,)
+        for column, leaf in leaves.items()
+    }
+    return {
+        column: aliases
+        for (column, aliases), hits in zip(
+            aliases_by_column.items(),
+            _label_hits(question, aliases_by_column.values()),
+            strict=True,
+        )
+        if hits
+    }
 
 
 def _matching_columns(left: str, right: str) -> bool:
@@ -136,7 +157,7 @@ def _ratio_order(
     question: str, aliases: tuple[tuple[str, ...], tuple[str, ...]]
 ) -> tuple[int, int] | None:
     first = tuple(
-        min(hit.start() for hit in _mentions(question, names)) for names in aliases
+        min(hit.start() for hit in hits) for hits in _label_hits(question, aliases)
     )
     default = (0, 1) if first[0] < first[1] else (1, 0)
     if "ratio" not in requested_arithmetic(question):
@@ -149,17 +170,20 @@ def _ratio_order(
             if reference[1] != reference[2]:
                 orders.add(default if reference[1] == "前者" else default[::-1])
             continue
-        mentioned = sum(bool(_mentions(clause, names)) for names in aliases)
+        hits_by_label = _label_hits(clause, aliases)
+        mentioned = sum(bool(hits) for hits in hits_by_label)
         if mentioned == 1 and _DIRECTION.search(clause):
             return None
         for connector in _DIRECTION.finditer(clause):
-            before = clause[: connector.start()]
-            after = clause[connector.end() :]
             left = [
-                index for index, names in enumerate(aliases) if _mentions(before, names)
+                index
+                for index, hits in enumerate(hits_by_label)
+                if any(hit.end() <= connector.start() for hit in hits)
             ]
             right = [
-                index for index, names in enumerate(aliases) if _mentions(after, names)
+                index
+                for index, hits in enumerate(hits_by_label)
+                if any(hit.start() >= connector.end() for hit in hits)
             ]
             if len(left) == len(right) == 1 and left != right:
                 orders.add((left[0], right[0]))
@@ -196,7 +220,13 @@ def answer_table_arithmetic(
         raise ValueError("Index and paper ID do not match.")
     rows = _read_rows(chunks, tables.pop(), next(iter(panels), ""))
     columns = _column_mentions(rows, normalized)
-    named_rows = [row for row in rows if _mentions(normalized, row.aliases())]
+    named_rows = [
+        row
+        for row, hits in zip(
+            rows, _label_hits(normalized, (row.aliases() for row in rows)), strict=True
+        )
+        if hits
+    ]
 
     if len(columns) == 2 and len(named_rows) <= 1:
         matching = [

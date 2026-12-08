@@ -944,6 +944,32 @@ def test_cross_paper_arithmetic_uses_exact_quoted_operands(
             [],
             0,
         ),
+        (
+            (("Method", "Dev / Score", "Test / Score"), ("Alpha", "12", "8")),
+            "表 1 的 Alpha 行中，Dev / Score 和 Test / Score 相差多少？",
+            [("difference", "4", "")],
+            1,
+        ),
+        (
+            (
+                ("Input", "Overall / Dev.", "Overall / Test"),
+                ("Q+Full Text", "29.05", "32.80"),
+                ("Q+Full Text w/ scaff.", "28.01", "33.63"),
+            ),
+            "表 1 的 Overall / Dev. 列中，Q+Full Text 和 Q+Full Text w/ scaff. 相差多少？",
+            [("difference", "1.04", "")],
+            2,
+        ),
+        (
+            (
+                ("Input", "Overall / Dev.", "Overall / Test"),
+                ("Q+Full Text", "29.05", "32.80"),
+                ("Q+Full Text w/ scaff.", "28.01", "33.63"),
+            ),
+            "表 1 的 Q+Full Text w/ scaff. 行中，Overall / Dev. 和 Overall / Test 相差多少？",
+            [("difference", "5.62", "")],
+            1,
+        ),
     ],
 )
 def test_same_table_arithmetic_uses_exact_selected_cells(
@@ -1005,6 +1031,10 @@ def test_same_table_arithmetic_uses_exact_selected_cells(
         if len(expected) == 2:
             assert result["calculations"][1]["expression"] == "8 ÷ 12 ≈ 0.66666667"
             assert "APF + MRC_S" in result["answer"] and "APF + MRC" in result["answer"]
+        if "Dev / Score" in question:
+            assert (
+                "Dev / Score" in result["answer"] and "Test / Score" in result["answer"]
+            )
         [stored] = client.get("/reading-history").raise_for_status().json()["entries"]
         assert stored["result"]["calculations"] == result["calculations"]
     else:

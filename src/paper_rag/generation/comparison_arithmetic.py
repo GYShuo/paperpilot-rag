@@ -308,7 +308,7 @@ def calculate_table_cells(
             operand = replace(operand, unit=unit)
         operands.append(operand)
         row = block.chunk.text.splitlines()[-1].split(" | ", 1)[0]
-        labels.append(f"{row} · {cell.column.rsplit(' / ', 1)[-1]}")
+        labels.append(f"{row} · {cell.column}")
     if operands[0].unit != operands[1].unit:
         return None
     if qualifiers[0] != qualifiers[1] and any(
