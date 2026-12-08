@@ -1,9 +1,7 @@
 import re
-from dataclasses import replace
 from functools import partial
 
-from paper_rag.generation.answer_parser import CitedClaim, ValidatedAnswer
-from paper_rag.generation.context_packer import EvidenceBlock
+from paper_rag.generation.answer_parser import ValidatedAnswer, combine_cited_answers
 from paper_rag.generation.prompt_builder import requests_table_evidence
 from paper_rag.generation.query_translation import contains_han
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
@@ -102,28 +100,4 @@ def answer_study_scope(
         retrieval_question=None if proposal else _SCOPE_QUERY,
         select_evidence=study_limitations,
     ).answer
-    if not observations.claims or not boundaries.claims:
-        return ValidatedAnswer(answer="unanswerable", answerable=False, citations=())
-
-    claims: list[CitedClaim] = []
-    evidence: dict[str, EvidenceBlock] = {}
-    for label, answer in zip(labels, (observations, boundaries), strict=True):
-        for index, claim in enumerate(answer.claims):
-            excerpts = []
-            for excerpt in claim.citations:
-                source = excerpt.evidence
-                chunk_id = source.chunk.chunk_id
-                if chunk_id not in evidence:
-                    evidence[chunk_id] = replace(
-                        source, evidence_id=f"E{len(evidence) + 1}"
-                    )
-                excerpts.append(replace(excerpt, evidence=evidence[chunk_id]))
-            claims.append(
-                CitedClaim((label if index == 0 else "") + claim.text, tuple(excerpts))
-            )
-    return ValidatedAnswer(
-        answer="\n".join(claim.text for claim in claims),
-        answerable=True,
-        citations=tuple(evidence.values()),
-        claims=tuple(claims),
-    )
+    return combine_cited_answers(zip(labels, (observations, boundaries), strict=True))

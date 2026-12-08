@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import cache
@@ -8,6 +9,7 @@ from paper_rag.generation.answer_parser import (
     AnswerValidationError,
     NumericEvidenceError,
     ValidatedAnswer,
+    combine_cited_answers,
     numeric_values,
     parse_answer,
     parse_claims,
@@ -25,9 +27,19 @@ from paper_rag.generation.prompt_builder import (
 )
 from paper_rag.generation.query_translation import contains_han, english_retrieval_query
 from paper_rag.pipeline.question_scope import comparison_search_question
+from paper_rag.pipeline.rag_pipeline import RAGPipeline
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.retrieval.paper_retriever import PaperRetriever
 from paper_rag.retrieval.windowed_dense_retriever import WindowedDenseRetriever
+
+_SEPARATE_PAPERS = re.compile(
+    r"分别|分別|各有|各自|各篇|每篇|\b(?:each|per)\s+(?:paper|study)\b", re.IGNORECASE
+)
+_PAPER_SCOPE = re.compile(
+    r"(?:两|兩|每|各|所选|所選)篇(?:论文|論文)的?|分别|分別|各(?=有)|"
+    r"\b(?:in\s+|for\s+)?(?:each|per)\s+(?:paper|study)\b\s*,?",
+    re.IGNORECASE,
+)
 
 
 def compare_papers(
@@ -130,6 +142,42 @@ def compare_papers(
         )
     parse = parse_claims if cited_claims else parse_answer
     local_claims = cited_claims and llm_client.config.api_mode == "mlx"
+    recheck_per_paper = (
+        local_claims and len(paper_titles) == 2 and _SEPARATE_PAPERS.search(question)
+    )
+
+    def recheck() -> ValidatedAnswer:
+        single_question = (
+            _PAPER_SCOPE.sub("", search_question).strip() or search_question
+        )
+        single_query = english_retrieval_query(single_question, llm_client)
+        pipeline = RAGPipeline(paper_retriever, llm_client, count_tokens)
+        parts = (
+            (
+                f"{title} · ",
+                pipeline.answer(
+                    paper_id,
+                    single_question,
+                    retrieval_question=single_query,
+                    cited_claims=True,
+                ).answer,
+            )
+            for paper_id, title in paper_titles.items()
+        )
+        return combine_cited_answers(parts)
+
+    def recheck_merged_claims(result: ValidatedAnswer) -> ValidatedAnswer:
+        if not (
+            recheck_per_paper and result.answerable and numeric_values(result.answer)
+        ):
+            return result
+        single_paper_claims = set()
+        for claim in result.claims:
+            sources = {excerpt.evidence.chunk.paper_id for excerpt in claim.citations}
+            if len(sources) == 1:
+                single_paper_claims.update(sources)
+        return result if single_paper_claims == required_papers else recheck()
+
     try:
         answer = parse(generation.data, packed)
     except NumericEvidenceError:
@@ -144,15 +192,22 @@ def compare_papers(
             candidates, numeric_budget, prioritize_numeric_evidence=True
         )
         generation = llm_client.generate_json(retry.messages)
-        answer = parse(generation.data, retry.packed_context)
+        try:
+            answer = parse(generation.data, retry.packed_context)
+        except NumericEvidenceError:
+            if recheck_per_paper:
+                return recheck()
+            raise
         if answer.answerable and not covers_all_papers(answer):
+            if recheck_per_paper:
+                return recheck()
             raise AnswerValidationError(
                 "A comparison must cite each selected paper."
             ) from None
-        return answer
+        return recheck_merged_claims(answer)
 
     if not answer.answerable or covers_all_papers(answer):
-        return answer
+        return recheck_merged_claims(answer)
 
     # A small local model can omit a paper when the prompt has many passages.
     # Retry with the highest-ranked passages, then ask for exact quotes if needed.
@@ -171,8 +226,15 @@ def compare_papers(
                 == required_papers
             ):
                 generation = llm_client.generate_json(focused_prompt.messages)
-                revised = parse(generation.data, focused)
+                try:
+                    revised = parse(generation.data, focused)
+                except NumericEvidenceError:
+                    if recheck_per_paper:
+                        return recheck()
+                    raise
                 if covers_all_papers(revised):
-                    return revised
+                    return recheck_merged_claims(revised)
 
+    if recheck_per_paper and numeric_values(answer.answer):
+        return recheck()
     raise AnswerValidationError("A comparison must cite each selected paper.")

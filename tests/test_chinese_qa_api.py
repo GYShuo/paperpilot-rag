@@ -168,6 +168,66 @@ def test_study_scope_separates_retrieval_and_merges_pdf_references(
     assert history[0]["result"]["claims"] == result["claims"]
 
 
+@pytest.mark.parametrize("wrong_number", [False, True])
+def test_local_comparison_rechecks_independent_values_when_combined_claim_is_ambiguous(
+    workspace, monkeypatch, wrong_number
+):
+    client, _, complete = workspace
+    config = api.LLMConfig().model_copy(update={"api_mode": "mlx"})
+    monkeypatch.setattr(api, "LLMConfig", lambda: config)
+    first, _ = upload_pdf(client, "First paper", FIRST_EVIDENCE)
+    second, _ = upload_pdf(client, "Second paper", SECOND_EVIDENCE)
+
+    def respond(**kwargs):
+        system, prompt = (message["content"] for message in kwargs["messages"])
+        if system.startswith(("Turn the question", "Rewrite the input question")):
+            return model_response(query="study participant count")
+        evidence = [
+            (quote, match[1])
+            for quote in (FIRST_EVIDENCE, SECOND_EVIDENCE)
+            if (
+                match := re.search(
+                    r"(?m)^\[(E\d+)\][^\n]+\n" + re.escape(quote), prompt
+                )
+            )
+        ]
+        if len(evidence) == 2:
+            return model_response(
+                claims=[
+                    {
+                        "text": "两篇各有28人和37人。"
+                        if wrong_number
+                        else "两篇各有28人和16人。",
+                        "citations": [
+                            {"evidence_id": item, "quote": quote}
+                            for quote, item in evidence
+                        ],
+                    }
+                ]
+            )
+        ((quote, evidence_id),) = evidence
+        return model_response(
+            claims=[
+                {
+                    "text": "共有28人。" if quote == FIRST_EVIDENCE else "共有16人。",
+                    "citations": [{"evidence_id": evidence_id, "quote": quote}],
+                }
+            ]
+        )
+
+    complete.side_effect = respond
+    response = client.post(
+        "/ask",
+        json={"question": "两篇论文各有多少名参与者？", "paper_ids": [first, second]},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert [citation["paper_id"] for citation in result["citations"]] == [first, second]
+    claims = result["claims"]
+    assert [claim["citations"][0]["evidence_id"] for claim in claims] == ["E1", "E2"]
+    assert "28" in claims[0]["text"] and "16" in claims[1]["text"]
+
+
 def test_table_citation_returns_the_indexed_row_and_pdf_page(
     workspace, tmp_path, monkeypatch
 ):

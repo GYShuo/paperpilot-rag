@@ -1,4 +1,5 @@
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Literal, Self
@@ -175,6 +176,38 @@ class ValidatedAnswer:
     @property
     def citation_ids(self) -> tuple[str, ...]:
         return tuple(block.evidence_id for block in self.citations)
+
+
+def combine_cited_answers(
+    parts: Iterable[tuple[str, ValidatedAnswer]],
+) -> ValidatedAnswer:
+    """Join independently validated claims and give their sources consistent IDs."""
+    claims: list[CitedClaim] = []
+    evidence: dict[str, EvidenceBlock] = {}
+    for label, answer in parts:
+        if not answer.claims:
+            return ValidatedAnswer(
+                answer="unanswerable", answerable=False, citations=()
+            )
+        for index, claim in enumerate(answer.claims):
+            excerpts = []
+            for excerpt in claim.citations:
+                source = excerpt.evidence
+                chunk_id = source.chunk.chunk_id
+                if chunk_id not in evidence:
+                    evidence[chunk_id] = replace(
+                        source, evidence_id=f"E{len(evidence) + 1}"
+                    )
+                excerpts.append(replace(excerpt, evidence=evidence[chunk_id]))
+            claims.append(
+                CitedClaim((label if index == 0 else "") + claim.text, tuple(excerpts))
+            )
+    return ValidatedAnswer(
+        answer="\n".join(claim.text for claim in claims) or "unanswerable",
+        answerable=bool(claims),
+        citations=tuple(evidence.values()),
+        claims=tuple(claims),
+    )
 
 
 def parse_answer(
