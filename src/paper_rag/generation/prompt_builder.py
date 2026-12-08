@@ -1,6 +1,7 @@
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from unicodedata import normalize
 
 from openai.types.chat import ChatCompletionMessageParam
 
@@ -105,8 +106,8 @@ PER_PAPER_CLAIMS = (
 )
 
 _TABLE_NUMBER = re.compile(
-    r"(?P<appendix>\bappendix\s+|附录\s*)?(?:\btable\s+|表(?:格)?\s*)"
-    r"(?P<number>\d+[A-Za-z]?)(?![A-Za-z0-9])",
+    r"(?P<appendix>\bappendix\s+|附录\s*)?(?:\btable\s+|(?<!子)表(?:格)?\s*)"
+    r"(?P<number>\d+[A-Za-z]?|[ivxlcdm]+)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 _SUBTABLE = re.compile(r"\bsub[ -]?table\b|子表", re.IGNORECASE)
@@ -129,6 +130,13 @@ def _matches_table(result: RankedChunkLike, requested: re.Match[str]) -> bool:
 
 def requests_table_evidence(question: str) -> bool:
     return bool(_TABLE_NUMBER.search(question) or _SUBTABLE.search(question))
+
+
+def numbered_table_references(question: str) -> set[tuple[bool, str]]:
+    return {
+        (bool(match["appendix"]), match["number"].casefold())
+        for match in _TABLE_NUMBER.finditer(normalize("NFKC", question))
+    }
 
 
 @dataclass(frozen=True)

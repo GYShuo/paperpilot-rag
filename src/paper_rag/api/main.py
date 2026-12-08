@@ -55,6 +55,7 @@ from paper_rag.pipeline.paper_importer import import_paper_pdf
 from paper_rag.pipeline.question_scope import exact_title_focus
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
 from paper_rag.pipeline.study_scope import answer_study_scope
+from paper_rag.pipeline.table_arithmetic import answer_table_arithmetic
 from paper_rag.retrieval.embedder import TextEmbedder
 from paper_rag.retrieval.library_retriever import load_library_retriever
 from paper_rag.retrieval.paper_retriever import PaperRetriever
@@ -933,27 +934,6 @@ def create_app(
             ) from exc
 
         titles = {record.paper_id: record.title for record in selected}
-        index_start = perf_counter()
-        with embedder_init_lock:
-            embedder = get_embedder()
-        try:
-            if len(selected) == 1:
-                store = WindowedIndexStore(selected[0].index_dir)
-                retriever = PaperRetriever.from_store(
-                    store, embedder, show_progress_bar=False
-                )
-                if selected[0].paper_id not in retriever.paper_ids:
-                    raise ValueError("Index and paper ID do not match.")
-            else:
-                library_retriever, titles = load_library_retriever(
-                    library, embedder, paper_ids
-                )
-        except (OSError, EOFError, TypeError, ValueError) as exc:
-            raise HTTPException(
-                status_code=503, detail="Unable to load the selected index."
-            ) from exc
-
-        index_seconds = perf_counter() - index_start
         qa_start = perf_counter()
         client = LLMClient(config)
         resolved_question = None
@@ -975,7 +955,32 @@ def create_app(
                     )
                 question = resolved_question
                 retrieval_question = None
-            if len(selected) == 1:
+            answer = None
+            index_start = perf_counter()
+            try:
+                if len(selected) == 1:
+                    store = WindowedIndexStore(selected[0].index_dir)
+                    answer = answer_table_arithmetic(store, paper_ids[0], question)
+                if answer is None:
+                    with embedder_init_lock:
+                        embedder = get_embedder()
+                    if len(selected) == 1:
+                        retriever = PaperRetriever.from_store(
+                            store, embedder, show_progress_bar=False
+                        )
+                        if selected[0].paper_id not in retriever.paper_ids:
+                            raise ValueError("Index and paper ID do not match.")
+                    else:
+                        library_retriever, titles = load_library_retriever(
+                            library, embedder, paper_ids
+                        )
+            except (OSError, EOFError, TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=503, detail="Unable to load the selected index."
+                ) from exc
+            index_seconds = perf_counter() - index_start
+
+            if answer is None and len(selected) == 1:
                 pipeline = RAGPipeline(
                     retriever=retriever,
                     llm_client=client,
@@ -990,7 +995,7 @@ def create_app(
                         retrieval_question=retrieval_question,
                         cited_claims=True,
                     ).answer
-            else:
+            elif answer is None:
                 answer = compare_papers(
                     question=question,
                     retriever=library_retriever,
@@ -1020,7 +1025,7 @@ def create_app(
         finally:
             client.close()
 
-        qa_seconds = perf_counter() - qa_start
+        qa_seconds = perf_counter() - qa_start - index_seconds
         citations = []
         for citation in answer.citations:
             chunk = citation.chunk

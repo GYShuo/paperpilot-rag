@@ -84,6 +84,22 @@
       "evidence": [{"paper": "mrc", "page": 4, "quote": "where R consists of three sub-reward functions, Rr, Rd, and Ra"}]
     },
     {
+      "id": "mrc-table-arithmetic",
+      "category": "single",
+      "papers": ["mrc"],
+      "question": "MRC 论文表 5 中 APF + MRC_S 和 APF + MRC 的平均重置次数相差多少？APF + MRC_S 是 APF + MRC 的多少倍？",
+      "reference_answer": "APF + MRC_S 为 2612.86，APF + MRC 为 1955.79。绝对差值为 657.07，前者约为后者的 1.3359614 倍。",
+      "answer_patterns": ["2612\\.86", "1955\\.79", "657\\.07", "1\\.3359614\\s*倍"],
+      "evidence": [{"paper": "mrc", "page": 8, "quote": "APF + MRC_S: 2612.86"}, {"paper": "mrc", "page": 8, "quote": "APF + MRC: 1955.79"}]
+    },
+    {
+      "id": "mrc-table-incompatible-statistics",
+      "category": "unanswerable",
+      "papers": ["mrc"],
+      "question": "表 5 的 APF+MRC 列，M 行和 SD 行相差多少？",
+      "reference_answer": "平均值和标准差的统计口径不同。"
+    },
+    {
       "id": "compare-demographics",
       "category": "comparison",
       "papers": ["nepr", "mrc"],

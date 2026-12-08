@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from unicodedata import normalize
@@ -36,7 +36,7 @@ _PAPER_RATIO_ORDER = re.compile(
 )
 _QUANTITY = re.compile(
     r"(?:(?P<currency>\$|US\$|U\.S\.\$|USD)\s*)?"
-    r"(?P<number>[+\-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[+\-]?\d{1,2})?)"
+    r"(?P<number>[+\-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:e[+\-]?\d{1,2})?)"
     r"\s*(?P<suffix>[^\d\s].*?)?",
     re.IGNORECASE,
 )
@@ -84,6 +84,7 @@ _NEARBY_DOLLAR = re.compile(
 )
 _VALUE_START = r"(?<![A-Za-z\d_.．+＋\-−－])(?<!\d[,，])"
 _VALUE_END = r"(?![A-Za-z\d_]|[.．,，]\d)"
+_HEADER_QUALIFIER = re.compile(r"\s*(?:\(([^()]*)\)|\[([^\[\]]*)\])$")
 
 
 class _OperandPayload(BaseModel):
@@ -108,6 +109,13 @@ class _Operand:
     table_position: tuple[str, str] | None
     excerpt: CitedExcerpt
     literal: str
+
+
+@dataclass(frozen=True)
+class TableCell:
+    evidence: EvidenceBlock
+    column: str
+    value: str
 
 
 def requested_arithmetic(question: str) -> tuple[CalculationOperation, ...]:
@@ -263,14 +271,82 @@ def parse_arithmetic(
         )
         return ValidatedAnswer("unanswerable", False, (), comparison_note=note)
 
+    return _calculate(left, right, operations, chinese)
+
+
+def calculate_table_cells(
+    cells: tuple[TableCell, TableCell],
+    operations: tuple[CalculationOperation, ...],
+    question: str,
+) -> ValidatedAnswer | None:
+    """Verify two already-selected cells against their indexed table rows."""
+    if cells[0] == cells[1]:
+        return None
+    operands = []
+    labels = []
+    qualifiers = []
+    for cell in cells:
+        block = cell.evidence
+        if block.chunk.kind != "table":
+            return None
+        operand = _resolve_operand(
+            _OperandPayload(
+                evidence_id=block.evidence_id,
+                quote=f"{cell.column}: {cell.value}",
+                value=cell.value,
+            ),
+            block,
+        )
+        if operand is None:
+            return None
+        qualifier = _HEADER_QUALIFIER.search(_text(cell.column))
+        suffix = (qualifier[1] or qualifier[2] or "").casefold() if qualifier else ""
+        qualifiers.append(suffix)
+        if unit := _UNITS.get(suffix):
+            if operand.unit[0] and operand.unit != unit:
+                return None
+            operand = replace(operand, unit=unit)
+        operands.append(operand)
+        row = block.chunk.text.splitlines()[-1].split(" | ", 1)[0]
+        labels.append(f"{row} · {cell.column.rsplit(' / ', 1)[-1]}")
+    if operands[0].unit != operands[1].unit:
+        return None
+    if qualifiers[0] != qualifiers[1] and any(
+        qualifier and qualifier not in _UNITS for qualifier in qualifiers
+    ):
+        return None
+    return _calculate(
+        *operands, operations, contains_han(question), labels=tuple(labels)
+    )
+
+
+def _calculate(
+    left: _Operand,
+    right: _Operand,
+    operations: tuple[CalculationOperation, ...],
+    chinese: bool,
+    *,
+    labels: tuple[str, ...] | None = None,
+) -> ValidatedAnswer:
+    inputs = (left, right)
+    excerpts = tuple(
+        {item.excerpt.evidence.evidence_id: item.excerpt for item in inputs}.values()
+    )
+    papers = tuple(excerpt.evidence for excerpt in excerpts)
+    if labels is None:
+        labels = tuple(
+            item.excerpt.evidence.paper_title or item.excerpt.evidence.chunk.paper_id
+            for item in inputs
+        )
+
     a, b = (_decimal_text(operand.number) for operand in inputs)
     unit = left.unit[1 if chinese else 0]
     steps = []
     sources = [
         "原文数值" if chinese else "Source values",
         *(
-            f"{paper.paper_title or paper.chunk.paper_id} · {operand.literal}"
-            for paper, operand in zip(papers, inputs)
+            f"{label} · {operand.literal}"
+            for label, operand in zip(labels, inputs, strict=True)
         ),
     ]
     messages = []

@@ -888,6 +888,130 @@ def test_cross_paper_arithmetic_uses_exact_quoted_operands(
 
 
 @pytest.mark.parametrize(
+    ("rows", "question", "expected", "citation_count"),
+    [
+        (
+            (
+                ("Result", "APF + MRC", "APF + MRC_S"),
+                ("M", "12", "8"),
+                ("SD", "2", "1"),
+            ),
+            "表 1 中 Result 为 M，APF + MRC 和 APF + MRC_S 相差多少？APF + MRC_S 是 APF + MRC 的多少倍？",
+            [("difference", "4", ""), ("ratio", "0.66666667", "倍")],
+            1,
+        ),
+        (
+            (
+                ("Method", "Runtime (ms)", "Score"),
+                ("Alpha", "12", "4"),
+                ("Beta", "8", "7"),
+            ),
+            "表 1 的 Runtime 列中，Alpha 和 Beta 相差多少？",
+            [("difference", "4", "毫秒")],
+            2,
+        ),
+        (
+            (("Result", "Baseline", "Variant"), ("M", "12", "8"), ("SD", "2", "1")),
+            "表 1 的 Baseline 列中，Result 的 M 和 SD 相差多少？",
+            [],
+            0,
+        ),
+        (
+            (
+                ("Method", "Runtime (ms)", "Runtime (s)"),
+                ("Alpha", "12", "4"),
+                ("Beta", "8", "7"),
+            ),
+            "表 1 的 Alpha 行中，Runtime (ms) 和 Runtime (s) 相差多少？",
+            [],
+            0,
+        ),
+        (
+            (("Method", "Runtime (ms)", "Control (ms)"), ("Alpha", "12", "4")),
+            "表 1 的 Alpha 行中，Runtime (s) 和 Control (ms) 相差多少？",
+            [],
+            0,
+        ),
+        (
+            (("Result", "Baseline", "Variant"), ("M", "12", "8")),
+            "表 1 中 M 行的 Baseline 和 Variant 相差多少？Variant 是 Unknown 的多少倍？",
+            [],
+            0,
+        ),
+        (
+            (("Method", "Dev / Score", "Dev / Baseline"), ("Alpha", "12", "8")),
+            "表 1 的 Alpha 行中，Test / Score 和 Dev / Baseline 相差多少？",
+            [],
+            0,
+        ),
+    ],
+)
+def test_same_table_arithmetic_uses_exact_selected_cells(
+    workspace, monkeypatch, rows, question, expected, citation_count
+):
+    client, _, complete = workspace
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((65, 62), "Table 1: Trial results.")
+        row_edges = range(85, 85 + 25 * (len(rows) + 1), 25)
+        for y in row_edges:
+            page.draw_line((60, y), (470, y))
+        for x in (60, 178, 328, 470):
+            page.draw_line((x, row_edges[0]), (x, row_edges[-1]))
+        for y, row in zip(list(row_edges)[:-1], rows, strict=True):
+            for x, value in zip((65, 183, 333), row, strict=True):
+                page.insert_text((x, y + 16), value)
+        pdf = document.tobytes()
+    uploaded = client.post("/papers", files={"file": ("trial.pdf", pdf)})
+    paper_id = uploaded.raise_for_status().json()["paper"]["paper_id"]
+    embedding_index = Mock(
+        side_effect=AssertionError("Table arithmetic loaded the embedding model")
+    )
+    monkeypatch.setattr(api.PaperRetriever, "from_store", embedding_index)
+    complete.side_effect = [
+        model_response(query="table 1 trial results"),
+        model_response(claims=[]),
+    ]
+
+    result = (
+        client.post(
+            "/ask",
+            json={
+                "question": question,
+                "paper_ids": [paper_id],
+                "save_to_history": True,
+            },
+        )
+        .raise_for_status()
+        .json()
+    )
+
+    assert result["answerable"] is bool(expected)
+    assert [
+        (s["operation"], s["value"], s["unit"]) for s in result["calculations"]
+    ] == expected
+    assert len(result["citations"]) == citation_count
+    complete.assert_not_called()
+    embedding_index.assert_not_called()
+    if expected:
+        assert all(
+            c["kind"] == "table" and c["page_number"] == 1 for c in result["citations"]
+        )
+        for citation in result["citations"]:
+            assert (
+                'id="row-marker"'
+                in client.get(citation["location_url"]).raise_for_status().text
+            )
+        if len(expected) == 2:
+            assert result["calculations"][1]["expression"] == "8 ÷ 12 ≈ 0.66666667"
+            assert "APF + MRC_S" in result["answer"] and "APF + MRC" in result["answer"]
+        [stored] = client.get("/reading-history").raise_for_status().json()["entries"]
+        assert stored["result"]["calculations"] == result["calculations"]
+    else:
+        assert result["comparison_note"]
+
+
+@pytest.mark.parametrize(
     ("first_value", "second_value", "question", "expected"),
     [
         ("95%", "90%", "两篇准确率的差值是多少？", ("5", "个百分点", False)),
