@@ -1300,6 +1300,8 @@ def test_chinese_query_distinguishes_model_failures(
 def test_serves_the_chinese_workspace():
     client = TestClient(workspace_app)
     response = client.get("/", follow_redirects=True)
+    styles = client.get("/workspace/styles.css")
+    script = client.get("/workspace/app.js")
     image = client.get("/workspace/art.webp")
 
     assert response.status_code == 200
@@ -1309,6 +1311,10 @@ def test_serves_the_chinese_workspace():
         'accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"'
         in response.text
     )
+    assert styles.status_code == 200
+    assert styles.headers["content-type"].startswith("text/css")
+    assert script.status_code == 200
+    assert script.headers["content-type"].startswith("application/javascript")
     assert image.status_code == 200
     assert image.headers["content-type"] == "image/webp"
 
