@@ -1,22 +1,24 @@
+from __future__ import annotations
+
 import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from time import perf_counter
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from openai import AsyncOpenAI, DefaultAsyncHttpx2Client, RateLimitError
-from ragas.embeddings import HuggingFaceEmbeddings
-from ragas.llms import llm_factory
-from ragas.metrics.collections import (
-    AnswerRelevancy,
-    ContextPrecision,
-    ContextRecall,
-    Faithfulness,
-)
 
 from paper_rag.evaluation.evaluation_config import EvaluationConfig
 from paper_rag.evaluation.token_usage import TokenUsage, TokenUsageTracker
+
+if TYPE_CHECKING:
+    from ragas.metrics.collections import (
+        AnswerRelevancy,
+        ContextPrecision,
+        ContextRecall,
+        Faithfulness,
+    )
 
 MetricStatus = Literal["ok", "skipped", "error"]
 
@@ -275,6 +277,15 @@ async def create_ragas_evaluator(
     config: EvaluationConfig,
 ) -> AsyncIterator[RagasEvaluator]:
     """Create an evaluator and manage its API client lifecycle."""
+
+    from ragas.embeddings import HuggingFaceEmbeddings
+    from ragas.llms import llm_factory
+    from ragas.metrics.collections import (
+        AnswerRelevancy,
+        ContextPrecision,
+        ContextRecall,
+        Faithfulness,
+    )
 
     usage_tracker = TokenUsageTracker()
 

@@ -4,7 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from paper_rag.evaluation.retrieval_evaluator import EvidenceLocation
+from paper_rag.evaluation.retrieval_evaluator import (
+    EvidenceLocation,
+    chunk_evidence_coverage,
+)
 from paper_rag.schemas import ChunkSpan, SectionChunk, SentenceTokenChunk
 
 # ============================================================
@@ -30,8 +33,10 @@ SPEC.loader.exec_module(SCRIPT_MODULE)
 RankedChunk = SCRIPT_MODULE.RankedChunk
 count_tokens = SCRIPT_MODULE.count_tokens
 evaluate_packed_context = SCRIPT_MODULE.evaluate_packed_context
+evaluate_ranked_chunks = SCRIPT_MODULE.evaluate_ranked_chunks
 pack_ranked_chunks = SCRIPT_MODULE.pack_ranked_chunks
 summarize_budget_results = SCRIPT_MODULE.summarize_budget_results
+summarize_ranking_results = SCRIPT_MODULE.summarize_ranking_results
 
 
 class FakeTokenizer:
@@ -101,6 +106,7 @@ def make_sentence_chunk(
     chunk_id: str,
     text: str,
     oversize_sentence: bool = False,
+    start_char: int = 0,
 ) -> SentenceTokenChunk:
     """Create a complete-sentence parent chunk."""
 
@@ -114,8 +120,8 @@ def make_sentence_chunk(
         spans=[
             ChunkSpan(
                 paragraph_index=0,
-                start_char=0,
-                end_char=len(text),
+                start_char=start_char,
+                end_char=start_char + len(text),
                 chunk_start=0,
                 chunk_end=len(text),
             )
@@ -480,3 +486,89 @@ def test_context_budget_utilization():
 
     assert result["context_tokens"] == 2
     assert result["budget_utilization"] == pytest.approx(0.2)
+
+
+# ============================================================
+# Raw ranking evaluation
+# ============================================================
+
+
+def test_v2_sentence_chunk_evidence_coverage():
+    chunk = make_sentence_chunk("chunk-1", "x" * 50, start_char=0)
+    location = EvidenceLocation(
+        section_index=0,
+        paragraph_index=0,
+        start_char=20,
+        end_char=80,
+    )
+
+    assert chunk_evidence_coverage(chunk, location) == pytest.approx(0.5)
+
+
+def test_raw_ranking_single_and_union():
+    """UNION should be able to combine evidence across parent chunks."""
+    location = EvidenceLocation(
+        section_index=0,
+        paragraph_index=0,
+        start_char=0,
+        end_char=100,
+    )
+    chunks = [
+        make_sentence_chunk("chunk-1", "x" * 40, start_char=0),
+        make_sentence_chunk("chunk-2", "x" * 40, start_char=40),
+        make_sentence_chunk("chunk-3", "x" * 100, start_char=0),
+    ]
+    ranked_chunks = [
+        make_ranked(chunk, rank)
+        for rank, chunk in enumerate(chunks, start=1)
+    ]
+
+    result = evaluate_ranked_chunks(
+        ranked_chunks=ranked_chunks,
+        locations=[location],
+        thresholds=(0.25, 0.5, 0.75),
+    )
+
+    assert result["single_ranks"] == {
+        "0.25": 1,
+        "0.5": 3,
+        "0.75": 3,
+    }
+    assert result["union_ranks"] == {
+        "0.25": 1,
+        "0.5": 2,
+        "0.75": 2,
+    }
+
+
+def test_raw_ranking_without_evidence():
+    with pytest.raises(ValueError, match="cannot be empty"):
+        evaluate_ranked_chunks(
+            ranked_chunks=[],
+            locations=[],
+            thresholds=(0.5,),
+        )
+
+
+def test_summarize_raw_ranking_results():
+    question_results = [
+        {
+            "single_ranks": {"0.5": 3},
+            "union_ranks": {"0.5": 2},
+        },
+        {
+            "single_ranks": {"0.5": None},
+            "union_ranks": {"0.5": None},
+        },
+    ]
+
+    summary = summarize_ranking_results(
+        question_results=question_results,
+        thresholds=(0.5,),
+    )
+
+    assert summary["single"]["0.5"]["hit@1"] == 0.0
+    assert summary["single"]["0.5"]["hit@5"] == 0.5
+    assert summary["single"]["0.5"]["mrr@10"] == pytest.approx(1 / 6)
+    assert summary["union"]["0.5"]["hit@5"] == 0.5
+    assert summary["union"]["0.5"]["mrr@10"] == pytest.approx(1 / 4)
