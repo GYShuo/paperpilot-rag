@@ -18,10 +18,17 @@
           <path d="M8.5 11h5"/>
         </svg>
       </span>
-      <span>PaperPilot</span>
+      <span class="brand-name">PaperPilot</span>
+    </div>
+    <div id="model-health" class="model-health" role="status" aria-live="polite">
+      <span id="model-status" class="model-status" hidden></span>
+      <span id="model-health-hint" class="model-health-hint" hidden></span>
+      <button id="retry-model-health" class="shell-button shell-pill-mini" type="button" hidden>重试</button>
     </div>
   </div>
   <div class="top-actions">
+    <button id="toggle-source-pane" class="shell-button" type="button"
+      aria-controls="source-pane" aria-expanded="false" hidden>对照分屏</button>
     <button id="toggle-topics" class="shell-button" type="button" aria-controls="topics">
       <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
         <path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
@@ -33,7 +40,7 @@
   </div>
 </header>
 
-<div class="layout">
+<div class="layout" id="workspace-layout">
   <aside class="library open" id="library" aria-labelledby="library-title">
     <div class="library-head">
       <h2 id="library-title">
@@ -58,6 +65,7 @@
         <strong>上传 PDF 或截图</strong>
         <span>支持 PDF、PNG、JPEG，可拖放导入</span>
       </span>
+      <span class="drop-cta">导入</span>
     </button>
 
     <p id="upload-note" class="feedback" role="status" hidden></p>
@@ -91,10 +99,11 @@
   <main class="room" id="room">
     <div class="room-head">
       <h2 id="room-title">论文问答</h2>
-      <p id="model-status" class="model-status" role="status" hidden></p>
-      <button class="link-button" id="toggle-history" type="button"
-        aria-expanded="false" aria-controls="history-form">查找历史</button>
-      <button class="link-button" id="close-notebook" type="button" hidden>返回问答</button>
+      <div class="room-head-actions">
+        <button class="link-button" id="toggle-history" type="button"
+          aria-expanded="false" aria-controls="history-form">查找历史</button>
+        <button class="link-button" id="close-notebook" type="button" hidden>返回问答</button>
+      </div>
     </div>
 
     <section class="notebook" id="notebook" aria-labelledby="notebook-title" hidden>
@@ -102,8 +111,8 @@
         <header class="notebook-heading">
           <h3 id="notebook-title" tabindex="-1"></h3>
           <div class="source-actions">
-            <a id="notebook-source" target="_blank" rel="noopener">打开原文 ↗</a>
-            <a id="export-notebook" download title="导出已保存的笔记和全部收藏">导出 Markdown</a>
+            <a id="notebook-source" class="pill-chip" target="_blank" rel="noopener">打开原文 ↗</a>
+            <a id="export-notebook" class="pill-chip" download title="导出已保存的笔记和全部收藏">导出 Markdown</a>
           </div>
         </header>
 
@@ -113,7 +122,7 @@
             <input class="search" id="reading-page" type="number" min="1" step="1"
               inputmode="numeric" required disabled>
             <button class="button button-primary" id="save-reading-page" type="submit" disabled>保存页码</button>
-            <a id="resume-reading" target="_blank" rel="noopener" hidden></a>
+            <a id="resume-reading" class="pill-chip pill-chip-ochre" target="_blank" rel="noopener" hidden></a>
             <button class="link-button link-button-subtle" id="clear-reading-page" type="button" hidden>清除页码</button>
           </div>
           <p class="feedback" id="reading-position-message" role="status"></p>
@@ -150,7 +159,7 @@
           <h3 id="topics-title" tabindex="-1">研究专题</h3>
           <div class="source-actions topic-nav">
             <button id="topic-back" class="link-button" type="button" hidden>全部专题</button>
-            <a id="topic-export" download hidden>导出 Markdown</a>
+            <a id="topic-export" class="pill-chip" download hidden>导出 Markdown</a>
             <button id="toggle-topic-search" class="link-button" aria-controls="topic-search"
               aria-expanded="false" type="button" hidden>搜索专题</button>
             <button id="rename-topic" class="link-button" aria-controls="topic-rename"
@@ -172,8 +181,14 @@
 
         <section id="topic-search" class="topic-search-pane" aria-label="专题搜索" hidden>
           <form id="topic-search-form" class="topic-search-form" role="search">
-            <input id="topic-search-query" class="search" type="search" maxlength="120" required
-              placeholder="搜索已保存的小结、笔记或引文" aria-label="搜索已保存的小结、笔记或引文">
+            <div class="search-field">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="11" cy="11" r="7"/>
+                <path d="m20 20-3.5-3.5"/>
+              </svg>
+              <input id="topic-search-query" class="search" type="search" maxlength="120" required
+                placeholder="搜索已保存的小结、笔记或引文" aria-label="搜索已保存的小结、笔记或引文">
+            </div>
             <button class="button button-primary" type="submit">搜索</button>
           </form>
           <p id="topic-search-status" class="feedback" role="status"></p>
@@ -216,8 +231,14 @@
             <details id="topic-picker" class="topic-picker">
               <summary>添加论文</summary>
               <form id="add-topic-papers">
-                <input id="topic-paper-filter" class="search" type="search"
-                  aria-label="查找要添加的论文" placeholder="按标题或缩写查找论文">
+                <div class="search-field">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7"/>
+                    <path d="m20 20-3.5-3.5"/>
+                  </svg>
+                  <input id="topic-paper-filter" class="search" type="search"
+                    aria-label="查找要添加的论文" placeholder="按标题或缩写查找论文">
+                </div>
                 <div id="topic-candidates" class="topic-candidates"></div>
                 <button id="topic-add" class="button button-primary" type="submit" disabled>加入专题</button>
               </form>
@@ -322,8 +343,8 @@
             <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
           </div>
           <button id="send" class="button send" type="submit" disabled>
-            <span>发送</span>
-            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <span id="send-label">发送</span>
+            <svg id="send-icon" class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M12 19V5"/>
               <path d="m5 12 7-7 7 7"/>
             </svg>
@@ -332,6 +353,29 @@
       </form>
     </div>
   </main>
+
+  <aside class="source-pane" id="source-pane" aria-labelledby="source-pane-title" hidden>
+    <header class="source-pane-head">
+      <div class="source-pane-meta">
+        <div class="source-pane-title-row">
+          <h2 id="source-pane-title">原文对照</h2>
+        </div>
+        <div class="source-pane-badges">
+          <span id="source-pane-page" class="pill-badge" hidden></span>
+          <span id="source-pane-kind" class="pill-badge pill-badge-accent" hidden></span>
+          <span id="split-reading-feedback" class="pill-badge pill-badge-emerald" role="status" hidden></span>
+        </div>
+      </div>
+      <div class="source-pane-actions">
+        <button id="split-set-reading-page" class="link-button" type="button" hidden>一键设为当前阅读页码</button>
+        <a id="split-open-tab" class="link-button" target="_blank" rel="noopener">新标签打开 ↗</a>
+        <button id="close-source-pane" class="link-button link-button-subtle" type="button" aria-label="关闭原文对照分屏">关闭</button>
+      </div>
+    </header>
+    <div class="source-pane-body">
+      <iframe id="source-frame" title="PDF 原文对照分屏"></iframe>
+    </div>
+  </aside>
 </div>
 
 <script src="/workspace/app.js" defer></script>

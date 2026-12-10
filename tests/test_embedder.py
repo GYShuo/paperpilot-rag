@@ -1,7 +1,13 @@
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import RLock
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 
-from paper_rag.retrieval.embedder import TextEmbedder
+from paper_rag.retrieval.embedder import TextEmbedder, resolve_embed_device
 from paper_rag.schemas import EmbeddingWindow
 
 
@@ -309,3 +315,87 @@ def test_encode_documents_empty_input():
 
     assert embeddings.shape == (0, 384)
     assert embeddings.dtype == np.float32
+
+
+def test_resolve_embed_device_explicit_and_env_precedence(monkeypatch):
+    monkeypatch.setenv("PAPERPILOT_EMBED_DEVICE", "mps")
+    assert resolve_embed_device("cpu") == "cpu"
+    assert resolve_embed_device("  cuda:1  ") == "cuda:1"
+
+    assert resolve_embed_device(None) == "mps"
+    assert resolve_embed_device("auto") == "mps"
+
+    monkeypatch.setenv("PAPERPILOT_EMBED_DEVICE", "  AUTO ")
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: True),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    assert resolve_embed_device() == "cuda"
+
+
+def test_resolve_embed_device_mps_cpu_and_probe_fallback(monkeypatch):
+    monkeypatch.delenv("PAPERPILOT_EMBED_DEVICE", raising=False)
+
+    fake_mps_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_mps_torch)
+    assert resolve_embed_device() == "mps"
+
+    fake_cpu_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_cpu_torch)
+    assert resolve_embed_device() == "cpu"
+
+    broken_torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: (_ for _ in ()).throw(RuntimeError("boom"))),
+        backends=SimpleNamespace(mps=None),
+    )
+    monkeypatch.setitem(sys.modules, "torch", broken_torch)
+    assert resolve_embed_device() == "cpu"
+
+
+def test_text_embedder_init_uses_resolved_device_and_rlock(monkeypatch):
+    fake_model = FakeModel()
+    constructor = Mock(return_value=fake_model)
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        SimpleNamespace(SentenceTransformer=constructor),
+    )
+    monkeypatch.setenv("PAPERPILOT_EMBED_DEVICE", "mps")
+
+    embedder = TextEmbedder(model_name="custom-model")
+
+    assert embedder.device == "mps"
+    assert isinstance(embedder._query_lock, type(RLock()))
+    constructor.assert_called_once_with("custom-model", device="mps")
+
+
+def test_text_embedder_rlock_reentrancy_and_concurrent_safety():
+    embedder = make_embedder()
+    embedder._query_lock = RLock()
+
+    windows = [
+        make_window("window-0", "hello world"),
+        make_window("window-1", "another window"),
+    ]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(embedder.encode_windows, windows, 2, False)
+            for _ in range(4)
+        ] + [
+            pool.submit(embedder.encode_query, f"query {i}")
+            for i in range(4)
+        ] + [
+            pool.submit(embedder.encode_documents, ["doc a", "doc b"])
+            for _ in range(4)
+        ]
+        for future in futures:
+            result = future.result(timeout=5)
+            assert result.dtype == np.float32

@@ -146,6 +146,7 @@ class RAGPipeline:
             [tuple[RankedChunkLike, ...]], tuple[RankedChunkLike, ...]
         ]
         | None = None,
+        on_stage: Callable[[str], None] | None = None,
     ) -> RAGResult:
         """Answer a question using retrieved evidence from one paper."""
 
@@ -154,11 +155,19 @@ class RAGPipeline:
         if not question:
             raise ValueError("Question must not be empty.")
 
+        def emit_stage(stage: str) -> None:
+            if on_stage is not None:
+                on_stage(stage)
+
         start_time = perf_counter()
 
         retrieval_start = perf_counter()
 
-        query = english_retrieval_query(retrieval_question or question, self.llm_client)
+        source_query = retrieval_question or question
+        if contains_han(source_query):
+            emit_stage("翻译查询")
+        query = english_retrieval_query(source_query, self.llm_client)
+        emit_stage("检索 1 篇论文")
         ranked_results = self.retriever.retrieve(
             paper_id=paper_id,
             question=query,
@@ -184,10 +193,12 @@ class RAGPipeline:
 
         preparation_seconds = perf_counter() - preparation_start
 
+        emit_stage("生成回答")
         generation = self.llm_client.generate_json(
             prepared.messages,
         )
 
+        emit_stage("核对原文引文与数值")
         parse = parse_claims if cited_claims else parse_answer
         answer = parse(
             generation.data,

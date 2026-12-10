@@ -1,4 +1,6 @@
-from threading import Lock
+import os
+from contextlib import nullcontext
+from threading import RLock
 
 import numpy as np
 
@@ -7,21 +9,49 @@ from paper_rag.schemas import EmbeddingWindow
 DEFAULT_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
 
+def resolve_embed_device(device: str | None = None) -> str:
+    """Resolve the embedding device from explicit override, env var, or hardware probe."""
+    if device is not None:
+        explicit = device.strip()
+        if explicit and explicit.lower() != "auto":
+            return explicit
+
+    env_device = os.getenv("PAPERPILOT_EMBED_DEVICE")
+    if env_device is not None:
+        configured = env_device.strip()
+        if configured and configured.lower() != "auto":
+            return configured
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return "mps"
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        return "cpu"
+
+    return "cpu"
+
+
 class TextEmbedder:
     """Encode documents and queries into normalized vectors."""
 
     def __init__(
         self,
         model_name: str = DEFAULT_MODEL_NAME,
-        device: str = "cpu",
+        device: str | None = None,
     ):
         from sentence_transformers import SentenceTransformer
 
         self.model_name = model_name
-        self._query_lock = Lock()
+        self.device = resolve_embed_device(device)
+        self._query_lock = RLock()
         self.model = SentenceTransformer(
             model_name,
-            device=device,
+            device=self.device,
         )
 
         self.dimension = self.model.get_embedding_dimension()
@@ -47,12 +77,14 @@ class TextEmbedder:
         if not isinstance(text, str):
             raise TypeError("Text must be a string.")
 
-        encoded = self.model.tokenizer(
-            text,
-            add_special_tokens=True,
-            truncation=False,
-            verbose=False,
-        )
+        lock = getattr(self, "_query_lock", None) or nullcontext()
+        with lock:
+            encoded = self.model.tokenizer(
+                text,
+                add_special_tokens=True,
+                truncation=False,
+                verbose=False,
+            )
 
         return len(encoded["input_ids"])
 
@@ -101,13 +133,15 @@ class TextEmbedder:
         if any(not isinstance(text, str) or not text.strip() for text in texts):
             raise ValueError("Document texts must be non-empty strings.")
 
-        embeddings = self.model.encode(
-            texts,
-            batch_size=batch_size,
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-            show_progress_bar=show_progress_bar,
-        )
+        lock = getattr(self, "_query_lock", None) or nullcontext()
+        with lock:
+            embeddings = self.model.encode(
+                texts,
+                batch_size=batch_size,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=show_progress_bar,
+            )
 
         return self._validate_embeddings(
             embeddings,
@@ -140,35 +174,36 @@ class TextEmbedder:
         max_length = self.max_seq_length
 
         texts = []
+        lock = getattr(self, "_query_lock", None) or nullcontext()
+        with lock:
+            for window in windows:
+                if not window.text.strip():
+                    raise ValueError(f"Embedding window {window.window_id} is empty.")
 
-        for window in windows:
-            if not window.text.strip():
-                raise ValueError(f"Embedding window {window.window_id} is empty.")
+                actual_count = self.count(window.text)
 
-            actual_count = self.count(window.text)
+                if actual_count > max_length:
+                    raise ValueError(
+                        f"Embedding window {window.window_id} exceeds "
+                        f"model maximum length: {actual_count} > {max_length}."
+                    )
 
-            if actual_count > max_length:
-                raise ValueError(
-                    f"Embedding window {window.window_id} exceeds "
-                    f"model maximum length: {actual_count} > {max_length}."
-                )
+                if actual_count != window.token_count:
+                    raise ValueError(
+                        f"Token count mismatch for window {window.window_id}: "
+                        f"stored={window.token_count}, actual={actual_count}. "
+                        "Check whether the same tokenizer was used."
+                    )
 
-            if actual_count != window.token_count:
-                raise ValueError(
-                    f"Token count mismatch for window {window.window_id}: "
-                    f"stored={window.token_count}, actual={actual_count}. "
-                    "Check whether the same tokenizer was used."
-                )
+                texts.append(window.text)
 
-            texts.append(window.text)
-
-        embeddings = self.model.encode(
-            texts,
-            batch_size=batch_size,
-            convert_to_numpy=True,
-            normalize_embeddings=True,
-            show_progress_bar=show_progress_bar,
-        )
+            embeddings = self.model.encode(
+                texts,
+                batch_size=batch_size,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=show_progress_bar,
+            )
 
         return self._validate_embeddings(
             embeddings,
@@ -184,7 +219,8 @@ class TextEmbedder:
         if not query.strip():
             raise ValueError("Query cannot be empty.")
 
-        with self._query_lock:
+        lock = getattr(self, "_query_lock", None) or nullcontext()
+        with lock:
             embedding = self.model.encode(
                 query,
                 convert_to_numpy=True,

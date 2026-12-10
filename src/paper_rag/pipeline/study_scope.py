@@ -1,4 +1,5 @@
 import re
+from collections.abc import Callable
 from functools import partial
 
 from paper_rag.generation.answer_parser import ValidatedAnswer, combine_cited_answers
@@ -37,7 +38,11 @@ _SCOPE_QUERY = (
 
 
 def answer_study_scope(
-    pipeline: RAGPipeline, paper_id: str, question: str
+    pipeline: RAGPipeline,
+    paper_id: str,
+    question: str,
+    *,
+    on_stage: Callable[[str], None] | None = None,
 ) -> ValidatedAnswer | None:
     """Answer observed results and study limitations with separately retrieved evidence."""
     if not (_RESULTS.search(question) and _LIMITS.search(question)):
@@ -92,6 +97,7 @@ def answer_study_scope(
         select_evidence=None
         if requests_table_evidence(focus)
         else partial(measured_results, human_study=human_study),
+        on_stage=on_stage,
     ).answer
     boundaries = pipeline.answer(
         paper_id,
@@ -99,5 +105,6 @@ def answer_study_scope(
         cited_claims=True,
         retrieval_question=None if proposal else _SCOPE_QUERY,
         select_evidence=study_limitations,
+        on_stage=on_stage,
     ).answer
     return combine_cited_answers(zip(labels, (observations, boundaries), strict=True))

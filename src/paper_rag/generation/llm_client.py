@@ -1,12 +1,16 @@
 import json
 from dataclasses import dataclass
+from ipaddress import ip_address
 from time import perf_counter
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
 from paper_rag.generation.config import LLMConfig
+
+_OPENAI_CLIENT_TYPE = OpenAI
 
 ModelErrorCode = Literal[
     "model_timeout",
@@ -72,6 +76,24 @@ class GenerationResult:
 
     latency_seconds: float
     finish_reason: str
+
+
+@dataclass(frozen=True)
+class LLMHealthStatus:
+    """Zero-token connectivity probe result for an LLM service."""
+
+    ready: bool
+    status: Literal["ready", "unavailable"]
+    detail: str
+    hint: str | None = None
+
+
+def _is_loopback_host(config: LLMConfig) -> bool:
+    host = (urlsplit(str(config.base_url)).hostname or "").strip("[]")
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return host.rstrip(".").casefold() == "localhost"
 
 
 class LLMClient:
@@ -170,6 +192,61 @@ class LLMClient:
             total_tokens=(usage.total_tokens if usage is not None else None),
             latency_seconds=latency,
             finish_reason=choice.finish_reason,
+        )
+
+    def check_health(self) -> LLMHealthStatus:
+        """Probe upstream model service availability without consuming tokens."""
+
+        probe_client = (
+            self._client.with_options(
+                timeout=min(self.config.timeout, 3.0),
+                max_retries=0,
+            )
+            if isinstance(self._client, _OPENAI_CLIENT_TYPE)
+            else self._client
+        )
+
+        try:
+            probe_client.models.list()
+        except (APIConnectionError, APITimeoutError, OSError):
+            hint = (
+                "请先在本机启动模型服务后重试"
+                if _is_loopback_host(self.config)
+                else "请检查远程模型服务地址与网络连通性后重试"
+            )
+            return LLMHealthStatus(
+                ready=False,
+                status="unavailable",
+                detail="模型服务未启动或无法连接",
+                hint=hint,
+            )
+        except APIStatusError as exc:
+            if exc.status_code in (401, 403):
+                return LLMHealthStatus(
+                    ready=False,
+                    status="unavailable",
+                    detail="模型服务鉴权失败，请检查 API Key",
+                    hint="请核对 .env 中的 LLM_API_KEY 是否正确且有访问权限后重试",
+                )
+            return LLMHealthStatus(
+                ready=False,
+                status="unavailable",
+                detail="模型服务响应异常",
+                hint=f"模型服务返回 HTTP {exc.status_code}，请检查模型服务状态与配置后重试",
+            )
+        except APIError:
+            return LLMHealthStatus(
+                ready=False,
+                status="unavailable",
+                detail="模型服务响应异常",
+                hint="请检查模型服务状态与配置后重试",
+            )
+
+        return LLMHealthStatus(
+            ready=True,
+            status="ready",
+            detail="模型服务已就绪",
+            hint=None,
         )
 
     def close(self) -> None:

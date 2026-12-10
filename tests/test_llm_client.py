@@ -4,7 +4,13 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from openai import APIConnectionError, BadRequestError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    BadRequestError,
+    OpenAI,
+)
 from pydantic import ValidationError
 
 from paper_rag.generation.config import LLMConfig
@@ -368,3 +374,121 @@ def test_close_client(config, mock_client):
     client.close()
 
     mock_client.close.assert_called_once()
+
+
+def test_check_health_ready_with_mock_client_makes_zero_chat_calls(config, mock_client):
+    mock_client.models.list.return_value = SimpleNamespace(data=[])
+    client = LLMClient(config, client=mock_client)
+
+    health = client.check_health()
+
+    assert health.ready is True
+    assert health.status == "ready"
+    assert health.detail == "模型服务已就绪"
+    assert health.hint is None
+    mock_client.with_options.assert_not_called()
+    mock_client.models.list.assert_called_once_with()
+    mock_client.chat.completions.create.assert_not_called()
+
+
+def test_check_health_real_openai_uses_with_options_and_zero_tokens():
+    seen_requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.method, request.url.path))
+        return httpx.Response(200, json={"object": "list", "data": []})
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    raw_openai = OpenAI(
+        api_key="test-key",
+        base_url="http://127.0.0.1:8080/v1",
+        http_client=http_client,
+        timeout=30.0,
+        max_retries=2,
+    )
+    config = LLMConfig(
+        _env_file=None,
+        api_key="test-key",
+        base_url="http://127.0.0.1:8080/v1",
+        model="local-model",
+    )
+    client = LLMClient(config, client=raw_openai)
+
+    try:
+        health = client.check_health()
+    finally:
+        client.close()
+
+    assert health.ready is True
+    assert health.status == "ready"
+    assert seen_requests == [("GET", "/v1/models")]
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected_hint_fragment"),
+    [
+        ("http://127.0.0.1:8080/v1", "本机启动模型服务"),
+        ("http://localhost:11434/v1", "本机启动模型服务"),
+        ("https://api.example.com/v1", "远程模型服务地址"),
+    ],
+)
+@pytest.mark.parametrize("error_factory", ["conn", "timeout", "os"])
+def test_check_health_connection_and_timeout_errors(
+    config, mock_client, base_url, expected_hint_fragment, error_factory
+):
+    config = config.model_copy(update={"base_url": base_url})
+    request = httpx.Request("GET", f"{base_url}/models")
+    if error_factory == "conn":
+        mock_client.models.list.side_effect = APIConnectionError(request=request)
+    elif error_factory == "timeout":
+        mock_client.models.list.side_effect = APITimeoutError(request=request)
+    else:
+        mock_client.models.list.side_effect = OSError("connection refused")
+
+    health = LLMClient(config, client=mock_client).check_health()
+
+    assert health.ready is False
+    assert health.status == "unavailable"
+    assert health.detail == "模型服务未启动或无法连接"
+    assert expected_hint_fragment in (health.hint or "")
+    mock_client.chat.completions.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_detail"),
+    [
+        (401, "鉴权失败"),
+        (403, "鉴权失败"),
+        (500, "响应异常"),
+    ],
+)
+def test_check_health_status_errors(config, mock_client, status_code, expected_detail):
+    request = httpx.Request("GET", "https://api.example.com/v1/models")
+    response = httpx.Response(status_code, request=request)
+    mock_client.models.list.side_effect = APIStatusError(
+        "status error", response=response, body=None
+    )
+
+    health = LLMClient(config, client=mock_client).check_health()
+
+    assert health.ready is False
+    assert health.status == "unavailable"
+    assert expected_detail in health.detail
+    assert health.hint is not None
+    mock_client.chat.completions.create.assert_not_called()
+
+
+def test_check_health_with_monkeypatched_openai_factory(config, mock_client, monkeypatch):
+    mock_client.models.list.return_value = SimpleNamespace(data=[])
+    monkeypatch.setattr(
+        "paper_rag.generation.llm_client.OpenAI",
+        lambda **_kwargs: mock_client,
+    )
+
+    health = LLMClient(config).check_health()
+
+    assert health.ready is True
+    assert health.status == "ready"
+    mock_client.models.list.assert_called_once_with()
+    mock_client.with_options.assert_not_called()
+    mock_client.chat.completions.create.assert_not_called()

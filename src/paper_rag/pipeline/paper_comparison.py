@@ -52,11 +52,16 @@ def compare_papers(
     top_k: int = 12,
     *,
     cited_claims: bool = False,
+    on_stage: Callable[[str], None] | None = None,
 ) -> ValidatedAnswer:
     """Compare selected papers using a validated set of evidence citations."""
     question = question.strip()
     if not question:
         raise ValueError("Question must not be empty.")
+
+    def emit_stage(stage: str) -> None:
+        if on_stage is not None:
+            on_stage(stage)
 
     required_papers = set(paper_titles)
     if len(required_papers) < 2:
@@ -80,7 +85,10 @@ def compare_papers(
         return ValidatedAnswer("unanswerable", False, (), comparison_note=note)
 
     search_question = comparison_search_question(question, list(paper_titles.values()))
+    if contains_han(search_question):
+        emit_stage("翻译查询")
     query = english_retrieval_query(search_question, llm_client, comparison=True)
+    emit_stage(f"检索 {len(paper_titles)} 篇论文")
     paper_retriever = PaperRetriever(
         chunks=retriever.chunks,
         windows=retriever.windows,
@@ -135,8 +143,10 @@ def compare_papers(
             citation.chunk.paper_id for citation in result.citations
         } == required_papers
 
+    emit_stage("生成回答")
     generation = llm_client.generate_json(prepared.messages)
     if operations:
+        emit_stage("核对原文引文与数值")
         return parse_arithmetic(
             generation.data, packed, tuple(paper_titles), operations, question
         )
@@ -150,6 +160,8 @@ def compare_papers(
         single_question = (
             _PAPER_SCOPE.sub("", search_question).strip() or search_question
         )
+        if contains_han(single_question):
+            emit_stage("翻译查询")
         single_query = english_retrieval_query(single_question, llm_client)
         pipeline = RAGPipeline(paper_retriever, llm_client, count_tokens)
         parts = (
@@ -160,6 +172,7 @@ def compare_papers(
                     single_question,
                     retrieval_question=single_query,
                     cited_claims=True,
+                    on_stage=on_stage,
                 ).answer,
             )
             for paper_id, title in paper_titles.items()
@@ -179,6 +192,7 @@ def compare_papers(
         return result if single_paper_claims == required_papers else recheck()
 
     try:
+        emit_stage("核对原文引文与数值")
         answer = parse(generation.data, packed)
     except NumericEvidenceError:
         if not local_claims:
@@ -191,8 +205,10 @@ def compare_papers(
         retry = prepare_comparison(
             candidates, numeric_budget, prioritize_numeric_evidence=True
         )
+        emit_stage("生成回答")
         generation = llm_client.generate_json(retry.messages)
         try:
+            emit_stage("核对原文引文与数值")
             answer = parse(generation.data, retry.packed_context)
         except NumericEvidenceError:
             if recheck_per_paper:
@@ -225,8 +241,10 @@ def compare_papers(
                 and {block.chunk.paper_id for block in focused.selected}
                 == required_papers
             ):
+                emit_stage("生成回答")
                 generation = llm_client.generate_json(focused_prompt.messages)
                 try:
+                    emit_stage("核对原文引文与数值")
                     revised = parse(generation.data, focused)
                 except NumericEvidenceError:
                     if recheck_per_paper:

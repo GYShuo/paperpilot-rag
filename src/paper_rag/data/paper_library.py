@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hashlib import file_digest
 from html import unescape
 from pathlib import Path
+from typing import Literal
 
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 from paper_rag.schemas import PaperDocument
@@ -25,6 +26,13 @@ class PaperRecord:
     status: str
     created_at: str
     reading_page: int | None = None
+
+
+@dataclass(frozen=True)
+class DeletePaperResult:
+    status: Literal["deleted", "not_found", "importing"]
+    record: PaperRecord | None = None
+    job_pdf_path: str | None = None
 
 
 class PaperLibrary:
@@ -130,6 +138,90 @@ class PaperLibrary:
                 ("archived" if archived else "ready", paper_id),
             )
             return self._get_paper(connection, paper_id)
+
+    def update_title(self, paper_id: str, title: str) -> PaperRecord | None:
+        """Update a paper's display title regardless of status."""
+        normalized = title.strip()
+        if not normalized:
+            raise ValueError("Title cannot be empty.")
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE papers SET title = ? WHERE paper_id = ?",
+                (normalized, paper_id),
+            )
+            return self._get_paper(connection, paper_id)
+
+    def delete_paper(self, paper_id: str) -> DeletePaperResult:
+        """Atomically delete a paper unless an import or rebuild is active."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing_tables = {
+                row["name"]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            record = (
+                self._get_paper(connection, paper_id)
+                if "papers" in existing_tables
+                else None
+            )
+            if record is None:
+                connection.rollback()
+                return DeletePaperResult(status="not_found")
+
+            job_pdf_path: str | None = None
+            if "paper_imports" in existing_tables:
+                job_row = connection.execute(
+                    "SELECT status, pdf_path FROM paper_imports WHERE paper_id = ?",
+                    (paper_id,),
+                ).fetchone()
+                if job_row is not None:
+                    if job_row["status"] in ("queued", "indexing"):
+                        connection.rollback()
+                        return DeletePaperResult(
+                            status="importing",
+                            record=record,
+                            job_pdf_path=job_row["pdf_path"],
+                        )
+                    job_pdf_path = job_row["pdf_path"]
+
+            if "paper_reading_positions" in existing_tables:
+                connection.execute(
+                    "DELETE FROM paper_reading_positions WHERE paper_id = ?",
+                    (paper_id,),
+                )
+            if "research_topic_papers" in existing_tables:
+                connection.execute(
+                    "DELETE FROM research_topic_papers WHERE paper_id = ?",
+                    (paper_id,),
+                )
+            if "paper_notes" in existing_tables:
+                connection.execute(
+                    "DELETE FROM paper_notes WHERE paper_id = ?",
+                    (paper_id,),
+                )
+            if "paper_bookmarks" in existing_tables:
+                connection.execute(
+                    "DELETE FROM paper_bookmarks WHERE paper_id = ?",
+                    (paper_id,),
+                )
+            if "paper_imports" in existing_tables:
+                connection.execute(
+                    "DELETE FROM paper_imports WHERE paper_id = ?",
+                    (paper_id,),
+                )
+            if "papers" in existing_tables:
+                connection.execute(
+                    "DELETE FROM papers WHERE paper_id = ?",
+                    (paper_id,),
+                )
+
+            return DeletePaperResult(
+                status="deleted",
+                record=record,
+                job_pdf_path=job_pdf_path,
+            )
 
     def set_reading_position(self, paper_id: str, page_number: int | None) -> None:
         with self._connect() as connection:

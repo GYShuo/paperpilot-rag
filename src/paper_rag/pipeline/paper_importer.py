@@ -11,7 +11,7 @@ def import_paper_pdf(
     pdf_path: Path,
     library: PaperLibrary,
     index_root: Path,
-    device: str = "cpu",
+    device: str | None = None,
     batch_size: int = 4,
     *,
     title_fallback: str | None = None,

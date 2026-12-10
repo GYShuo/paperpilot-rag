@@ -1,5 +1,7 @@
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable
+from pathlib import Path
+from threading import Lock
 from typing import Literal
 
 import numpy as np
@@ -264,3 +266,95 @@ class PaperRetriever:
                 bm25_results=bm25_results,
             )
         )
+
+
+class PaperRetrieverCache:
+    """Thread-safe LRU cache for per-paper PaperRetriever instances."""
+
+    def __init__(self, maxsize: int = 32) -> None:
+        if maxsize < 1:
+            raise ValueError("maxsize must be at least 1.")
+        self.maxsize = maxsize
+        self._lock = Lock()
+        self._entries: OrderedDict[tuple[str, str], PaperRetriever] = OrderedDict()
+        self._paper_epochs: dict[str, int] = {}
+        self._key_epochs: dict[tuple[str, str], int] = {}
+        self._global_epoch = 0
+
+    @staticmethod
+    def _normalize_dir(index_dir: str | Path) -> str:
+        return str(Path(index_dir).resolve())
+
+    def get_or_load(
+        self,
+        paper_id: str,
+        index_dir: str | Path,
+        embedder: TextEmbedder,
+        *,
+        loader: Callable[[WindowedIndexStore, TextEmbedder], PaperRetriever]
+        | None = None,
+    ) -> PaperRetriever:
+        normalized_dir = self._normalize_dir(index_dir)
+        key = (paper_id, normalized_dir)
+
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._entries.move_to_end(key)
+                return cached
+            paper_epoch = self._paper_epochs.get(paper_id, 0)
+            key_epoch = self._key_epochs.get(key, 0)
+            global_epoch = self._global_epoch
+
+        load_fn = (
+            loader
+            if loader is not None
+            else lambda store, active_embedder: PaperRetriever.from_store(
+                store, active_embedder, show_progress_bar=False
+            )
+        )
+        store = WindowedIndexStore(normalized_dir)
+        retriever = load_fn(store, embedder)
+
+        if paper_id not in retriever.paper_ids:
+            raise ValueError("Index and paper ID do not match.")
+
+        with self._lock:
+            if (
+                self._paper_epochs.get(paper_id, 0) == paper_epoch
+                and self._key_epochs.get(key, 0) == key_epoch
+                and self._global_epoch == global_epoch
+            ):
+                self._entries[key] = retriever
+                self._entries.move_to_end(key)
+                while len(self._entries) > self.maxsize:
+                    self._entries.popitem(last=False)
+
+        return retriever
+
+    def invalidate(
+        self, paper_id: str, index_dir: str | Path | None = None
+    ) -> int:
+        with self._lock:
+            if index_dir is None:
+                self._paper_epochs[paper_id] = (
+                    self._paper_epochs.get(paper_id, 0) + 1
+                )
+                matching = [key for key in self._entries if key[0] == paper_id]
+                for key in matching:
+                    del self._entries[key]
+                return len(matching)
+
+            key = (paper_id, self._normalize_dir(index_dir))
+            self._key_epochs[key] = self._key_epochs.get(key, 0) + 1
+            if key in self._entries:
+                del self._entries[key]
+                return 1
+            return 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._paper_epochs.clear()
+            self._key_epochs.clear()
+            self._global_epoch += 1

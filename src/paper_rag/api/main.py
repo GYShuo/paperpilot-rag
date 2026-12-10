@@ -1,6 +1,8 @@
 import re
-from asyncio import to_thread
+import shutil
+from asyncio import CancelledError, Queue, get_running_loop, to_thread, wait_for
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC
 from email.utils import format_datetime, parsedate_to_datetime
 from functools import cache
@@ -19,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 import pymupdf
 from fastapi import FastAPI, HTTPException, Query, Request, Response, UploadFile
 from fastapi import Path as PathParam
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from paper_rag.api.pdf_location import parse_page_region, render_pdf_location
@@ -41,6 +43,7 @@ from paper_rag.generation.answer_parser import (
     CalculationStep,
     NumericEvidenceError,
 )
+from paper_rag.generation.comparison_arithmetic import requested_arithmetic
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.follow_up import resolve_follow_up
@@ -49,6 +52,7 @@ from paper_rag.generation.llm_client import (
     LLMGenerationError,
     ModelErrorCode,
 )
+from paper_rag.generation.prompt_builder import numbered_table_references
 from paper_rag.generation.token_counter import PromptTokenCounter
 from paper_rag.pipeline.import_worker import run_import_worker
 from paper_rag.pipeline.paper_comparison import compare_papers
@@ -59,7 +63,7 @@ from paper_rag.pipeline.study_scope import answer_study_scope
 from paper_rag.pipeline.table_arithmetic import answer_table_arithmetic
 from paper_rag.retrieval.embedder import TextEmbedder
 from paper_rag.retrieval.library_retriever import load_library_retriever
-from paper_rag.retrieval.paper_retriever import PaperRetriever
+from paper_rag.retrieval.paper_retriever import PaperRetriever, PaperRetrieverCache
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 
 QA_ERROR_HEADER = "X-PaperPilot-Error"
@@ -165,6 +169,20 @@ class PaperReference(BaseModel):
 class ModelInfo(BaseModel):
     name: str
     connection: Literal["loopback", "remote"]
+
+
+class ModelHealthResponse(BaseModel):
+    ready: bool
+    status: Literal["ready", "unavailable", "unconfigured"]
+    model: ModelInfo | None = None
+    detail: str
+    hint: str | None = None
+
+
+class PaperUpdate(BaseModel):
+    title: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)
+    ]
 
 
 class FollowUpReference(BaseModel):
@@ -357,6 +375,59 @@ def paper_response(record: PaperRecord) -> PaperResponse:
     )
 
 
+def _sse_event(event: str, payload: dict[str, object]) -> str:
+    return f"event: {event}\ndata: {dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _remove_file_and_empty_parent(file_path: Path, root: Path) -> None:
+    try:
+        resolved_file = file_path.resolve()
+        resolved_root = root.resolve()
+        if resolved_file != resolved_root and resolved_file.is_relative_to(resolved_root):
+            resolved_file.unlink(missing_ok=True)
+            parent = resolved_file.parent
+            if parent != resolved_root and parent.is_relative_to(resolved_root):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    pass
+        else:
+            file_path.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("Unable to remove paper PDF: %s", file_path)
+
+
+def _remove_index_dir(target: Path, index_root: Path) -> None:
+    try:
+        resolved_target = target.resolve()
+        resolved_root = index_root.resolve()
+    except OSError:
+        return
+    if (
+        resolved_target == resolved_root
+        or resolved_root.is_relative_to(resolved_target)
+        or resolved_target == Path(resolved_target.anchor)
+    ):
+        return
+    shutil.rmtree(resolved_target, ignore_errors=True)
+
+
+class _RequestCancelled(Exception):
+    pass
+
+
+class _CancellableStreamingResponse(StreamingResponse):
+    def __init__(self, *args, on_close, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()
+
+
 def verified_pdf_data(record: PaperRecord) -> bytes:
     try:
         data = Path(record.pdf_path).read_bytes()
@@ -388,6 +459,59 @@ def create_app(
     staging_lock = Lock()
     import_lock = Lock()
     embedder_init_lock = Lock()
+    retriever_cache = PaperRetrieverCache(maxsize=32)
+    token_counter_lock = Lock()
+    token_counters: dict[str, tuple[object, PromptTokenCounter]] = {}
+    llm_client_lock = Lock()
+    cached_llm_client: tuple[object, LLMClient] | None = None
+    active_uploads_lock = Lock()
+    active_uploads: dict[str, int] = {}
+
+    @cache
+    def get_embedder() -> TextEmbedder:
+        return TextEmbedder()
+
+    def get_token_counter(model: str) -> PromptTokenCounter:
+        counter_cls = PromptTokenCounter
+        with token_counter_lock:
+            cached = token_counters.get(model)
+            if cached is not None and cached[0] is counter_cls:
+                return cached[1]
+            counter = counter_cls(model)
+            token_counters[model] = (counter_cls, counter)
+            return counter
+
+    def get_llm_client(config: LLMConfig) -> LLMClient:
+        nonlocal cached_llm_client
+        client_cls = LLMClient
+        with llm_client_lock:
+            if cached_llm_client is not None:
+                cached_cls, current = cached_llm_client
+                if cached_cls is client_cls and current.config == config:
+                    return current
+                old_client = current
+            else:
+                old_client = None
+            client = client_cls(config)
+            cached_llm_client = (client_cls, client)
+        if old_client is not None:
+            old_client.close()
+        return client
+
+    def close_runtime_resources() -> None:
+        nonlocal cached_llm_client
+        with llm_client_lock:
+            old_client = cached_llm_client[1] if cached_llm_client is not None else None
+            cached_llm_client = None
+        if old_client is not None:
+            try:
+                old_client.close()
+            except Exception:
+                logger.exception("Unable to close cached LLM client")
+        with token_counter_lock:
+            token_counters.clear()
+        retriever_cache.clear()
+        get_embedder.cache_clear()
 
     def import_queued_pdf(job: ImportJob) -> None:
         with import_lock:
@@ -402,31 +526,30 @@ def create_app(
                 expected_paper_id=job.paper_id,
                 rebuild=job.kind == "rebuild",
             )
+        retriever_cache.invalidate(job.paper_id)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if not process_imports:
-            yield
-            return
-        stop = Event()
-        worker = Thread(
-            target=run_import_worker,
-            args=(jobs, import_queued_pdf, stop),
-            name="paper-import-worker",
-            daemon=True,
-        )
-        worker.start()
+        stop: Event | None = None
+        worker: Thread | None = None
+        if process_imports:
+            stop = Event()
+            worker = Thread(
+                target=run_import_worker,
+                args=(jobs, import_queued_pdf, stop),
+                name="paper-import-worker",
+                daemon=True,
+            )
+            worker.start()
         try:
             yield
         finally:
-            stop.set()
-            await to_thread(worker.join, 1)
+            if stop is not None and worker is not None:
+                stop.set()
+                await to_thread(worker.join, 1)
+            close_runtime_resources()
 
     app = FastAPI(title="PaperPilot API", lifespan=lifespan)
-
-    @cache
-    def get_embedder() -> TextEmbedder:
-        return TextEmbedder(device="cpu")
 
     def get_papers(paper_ids: list[str]) -> list[PaperRecord]:
         records = {record.paper_id: record for record in library.list_papers()}
@@ -448,6 +571,28 @@ def create_app(
             raise HTTPException(status_code=503, detail="问答模型配置不可用。") from exc
         response.headers["Cache-Control"] = "no-store"
         return model_info(config)
+
+    @app.get("/model/health")
+    def get_model_health(response: Response) -> ModelHealthResponse:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            config = LLMConfig()
+        except ValueError:
+            return ModelHealthResponse(
+                ready=False,
+                status="unconfigured",
+                model=None,
+                detail="问答模型配置不可用。",
+                hint="请检查 .env 中的 LLM_BASE_URL、LLM_API_KEY 与 LLM_MODEL 配置。",
+            )
+        health = get_llm_client(config).check_health()
+        return ModelHealthResponse(
+            ready=health.ready,
+            status=health.status,
+            model=model_info(config),
+            detail=health.detail,
+            hint=health.hint,
+        )
 
     def get_import_job(paper_id: str) -> ImportJob:
         job = jobs.get(paper_id)
@@ -491,6 +636,37 @@ def create_app(
     @app.get("/papers/{paper_id}")
     def get_paper(paper_id: str) -> PaperResponse:
         return paper_response(get_papers([paper_id])[0])
+
+    @app.patch("/papers/{paper_id}", response_model=PaperResponse)
+    def update_paper(paper_id: str, payload: PaperUpdate) -> PaperResponse:
+        record = library.update_title(paper_id, payload.title)
+        if record is None:
+            raise HTTPException(status_code=404, detail="找不到该论文。")
+        return paper_response(record)
+
+    @app.delete("/papers/{paper_id}", status_code=204)
+    def delete_paper(paper_id: str) -> None:
+        with active_uploads_lock:
+            uploading = active_uploads.get(paper_id, 0) > 0
+        if uploading:
+            raise HTTPException(
+                status_code=409, detail="该论文正在导入或重建索引，请稍后再删除。"
+            )
+        outcome = library.delete_paper(paper_id)
+        if outcome.status == "not_found":
+            raise HTTPException(status_code=404, detail="找不到该论文。")
+        if outcome.status == "importing":
+            raise HTTPException(
+                status_code=409, detail="该论文正在导入或重建索引，请稍后再删除。"
+            )
+
+        retriever_cache.invalidate(paper_id)
+        record = outcome.record
+        if record is not None:
+            _remove_file_and_empty_parent(Path(record.pdf_path), upload_root)
+            if outcome.job_pdf_path:
+                _remove_file_and_empty_parent(Path(outcome.job_pdf_path), upload_root)
+            _remove_index_dir(Path(record.index_dir), index_root)
 
     @app.put("/papers/{paper_id}/reading-position")
     def set_reading_position(
@@ -737,6 +913,7 @@ def create_app(
         record = library.set_archived(paper_id, True)
         if record is None:
             raise HTTPException(status_code=404, detail="找不到该论文。")
+        retriever_cache.invalidate(paper_id)
         return paper_response(record)
 
     @app.post("/papers/{paper_id}/restore")
@@ -754,7 +931,9 @@ def create_app(
         pdf_path = Path(record.pdf_path)
         if not pdf_path.is_file():
             raise HTTPException(status_code=404, detail="原文 PDF 不可用。")
-        return jobs.enqueue_rebuild(paper_id, record.title, pdf_path)
+        job = jobs.enqueue_rebuild(paper_id, record.title, pdf_path)
+        retriever_cache.invalidate(paper_id)
+        return job
 
     @app.get(
         "/papers/{paper_id}/pdf",
@@ -828,6 +1007,10 @@ def create_app(
     def upload_paper(file: UploadFile, response: Response) -> UploadResponse:
         with import_lock:
             stored = store_pdf(file, upload_root, staging_lock)
+            with active_uploads_lock:
+                active_uploads[stored.paper_id] = (
+                    active_uploads.get(stored.paper_id, 0) + 1
+                )
             try:
                 record, reused = import_paper_pdf(
                     stored.path, library, index_root, max_pages=MAX_PDF_PAGES
@@ -836,7 +1019,16 @@ def create_app(
                 if stored.created:
                     stored.path.unlink(missing_ok=True)
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+            finally:
+                with active_uploads_lock:
+                    remaining = active_uploads.get(stored.paper_id, 0) - 1
+                    if remaining <= 0:
+                        active_uploads.pop(stored.paper_id, None)
+                    else:
+                        active_uploads[stored.paper_id] = remaining
 
+        if not reused:
+            retriever_cache.invalidate(record.paper_id)
         if reused:
             response.status_code = 200
         return UploadResponse(paper=paper_response(record), reused_index=reused)
@@ -899,9 +1091,21 @@ def create_app(
             next_before=entries[-1].id if len(records) > limit else None,
         )
 
-    @app.post("/ask")
-    def ask(payload: AskRequest, request: Request, response: Response) -> AskResponse:
-        started = perf_counter()
+    @dataclass
+    class _PreparedAsk:
+        paper_ids: list[str]
+        selected: list[PaperRecord]
+        topic_id: int | None
+        topic_ref: TopicReference | None
+        previous: object | None
+        previous_result: AskResponse | None
+        retrieval_question: str | None
+        config: LLMConfig
+        counter: PromptTokenCounter
+        budget: ContextBudget
+        titles: dict[str, str]
+
+    def prepare_ask(payload: AskRequest) -> _PreparedAsk:
         paper_ids = list(dict.fromkeys(payload.paper_ids))
         topic_id = payload.topic_id
         topic_ref = None
@@ -956,7 +1160,7 @@ def create_app(
 
         try:
             config = LLMConfig()
-            counter = PromptTokenCounter(config.model)
+            counter = get_token_counter(config.model)
             if len(selected) == 1:
                 budget = ContextBudget(
                     max_completion_tokens=config.max_completion_tokens
@@ -969,12 +1173,55 @@ def create_app(
             ) from exc
 
         titles = {record.paper_id: record.title for record in selected}
+        return _PreparedAsk(
+            paper_ids=paper_ids,
+            selected=selected,
+            topic_id=topic_id,
+            topic_ref=topic_ref,
+            previous=previous,
+            previous_result=previous_result,
+            retrieval_question=retrieval_question,
+            config=config,
+            counter=counter,
+            budget=budget,
+            titles=titles,
+        )
+
+    def execute_ask(
+        payload: AskRequest,
+        prepared: _PreparedAsk,
+        request: Request,
+        *,
+        on_stage=None,
+        cancel_event: Event | None = None,
+    ) -> tuple[AskResponse, dict[str, float]]:
+        started = perf_counter()
+        paper_ids = prepared.paper_ids
+        selected = prepared.selected
+        topic_id = prepared.topic_id
+        topic_ref = prepared.topic_ref
+        previous = prepared.previous
+        previous_result = prepared.previous_result
+        retrieval_question = prepared.retrieval_question
+        config = prepared.config
+        counter = prepared.counter
+        budget = prepared.budget
+        titles = prepared.titles
+
+        def check_cancelled() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _RequestCancelled()
+
         qa_start = perf_counter()
-        client = LLMClient(config)
+        client = get_llm_client(config)
         resolved_question = None
         try:
             question = payload.question
             if previous is not None and previous_result is not None:
+                check_cancelled()
+                if on_stage is not None:
+                    on_stage("解析追问")
+                check_cancelled()
                 resolved_question = resolve_follow_up(
                     client,
                     previous_question=previous_result.resolved_question
@@ -995,17 +1242,32 @@ def create_app(
             try:
                 if len(selected) == 1:
                     store = WindowedIndexStore(selected[0].index_dir)
+                    check_cancelled()
+                    if (
+                        on_stage is not None
+                        and requested_arithmetic(question)
+                        and numbered_table_references(question)
+                    ):
+                        on_stage("检索 1 篇论文")
                     answer = answer_table_arithmetic(store, paper_ids[0], question)
                 if answer is None:
+                    check_cancelled()
                     with embedder_init_lock:
                         embedder = get_embedder()
                     if len(selected) == 1:
-                        retriever = PaperRetriever.from_store(
-                            store, embedder, show_progress_bar=False
+                        check_cancelled()
+                        retriever = retriever_cache.get_or_load(
+                            selected[0].paper_id,
+                            selected[0].index_dir,
+                            embedder,
+                            loader=lambda store, active_embedder: (
+                                PaperRetriever.from_store(
+                                    store, active_embedder, show_progress_bar=False
+                                )
+                            ),
                         )
-                        if selected[0].paper_id not in retriever.paper_ids:
-                            raise ValueError("Index and paper ID do not match.")
                     else:
+                        check_cancelled()
                         library_retriever, titles = load_library_retriever(
                             library, embedder, paper_ids
                         )
@@ -1016,21 +1278,27 @@ def create_app(
             index_seconds = perf_counter() - index_start
 
             if answer is None and len(selected) == 1:
+                check_cancelled()
                 pipeline = RAGPipeline(
                     retriever=retriever,
                     llm_client=client,
                     count_tokens=counter.count,
                     budget=budget,
                 )
-                answer = answer_study_scope(pipeline, paper_ids[0], question)
+                answer = answer_study_scope(
+                    pipeline, paper_ids[0], question, on_stage=on_stage
+                )
                 if answer is None:
+                    check_cancelled()
                     answer = pipeline.answer(
                         paper_id=paper_ids[0],
                         question=question,
                         retrieval_question=retrieval_question,
                         cited_claims=True,
+                        on_stage=on_stage,
                     ).answer
             elif answer is None:
+                check_cancelled()
                 answer = compare_papers(
                     question=question,
                     retriever=library_retriever,
@@ -1040,7 +1308,10 @@ def create_app(
                     budget=budget,
                     top_k=max(12, len(paper_ids)),
                     cited_claims=True,
+                    on_stage=on_stage,
                 )
+        except _RequestCancelled:
+            raise
         except LLMGenerationError as exc:
             raise model_error_response(exc) from exc
         except NumericEvidenceError as exc:
@@ -1057,9 +1328,8 @@ def create_app(
             ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        finally:
-            client.close()
 
+        check_cancelled()
         qa_seconds = perf_counter() - qa_start - index_seconds
         citations = []
         for citation in answer.citations:
@@ -1103,9 +1373,6 @@ def create_app(
             "qa": qa_seconds,
             "total": perf_counter() - started,
         }
-        response.headers["Server-Timing"] = ", ".join(
-            f"{name};dur={seconds * 1000:.1f}" for name, seconds in timings.items()
-        )
         result = AskResponse(
             answerable=answer.answerable,
             answer=answer.answer,
@@ -1143,6 +1410,7 @@ def create_app(
             calculations=list(answer.calculations),
             comparison_note=answer.comparison_note,
         )
+        check_cancelled()
         if payload.save_to_history:
             # Persist library-relative links so restoring on a different port
             # or opening another local workspace still uses its own PDF route.
@@ -1165,6 +1433,7 @@ def create_app(
                     *(paper.title for paper in result.paper_scope),
                 ]
             )
+            check_cancelled()
             try:
                 result.history_id, linked = history.append(
                     payload.question, saved.model_dump_json(), search_text, topic_id
@@ -1173,7 +1442,132 @@ def create_app(
                     result.topic = None
             except SQLiteError:
                 logger.exception("Unable to save the reading history entry")
+        return result, timings
+
+    @app.post("/ask")
+    def ask(payload: AskRequest, request: Request, response: Response) -> AskResponse:
+        prepared = prepare_ask(payload)
+        result, timings = execute_ask(payload, prepared, request)
+        response.headers["Server-Timing"] = ", ".join(
+            f"{name};dur={seconds * 1000:.1f}" for name, seconds in timings.items()
+        )
         return result
+
+    @app.post("/ask/stream")
+    async def ask_stream(payload: AskRequest, request: Request) -> StreamingResponse:
+        prepared = prepare_ask(payload)
+        loop = get_running_loop()
+        queue: Queue[tuple[str, dict[str, object]] | None] = Queue()
+        cancel_event = Event()
+
+        def safe_put(item: tuple[str, dict[str, object]] | None) -> None:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(queue.put_nowait, item)
+            except RuntimeError:
+                pass
+
+        paper_count = len(prepared.selected)
+        last_stage: str | None = None
+        stage_index = 0
+
+        def emit_stage(stage: str) -> None:
+            nonlocal last_stage, stage_index
+            if cancel_event.is_set():
+                raise _RequestCancelled()
+            if paper_count > 1 and stage == "检索 1 篇论文":
+                stage = f"检索 {paper_count} 篇论文"
+            if stage == last_stage:
+                return
+            last_stage = stage
+            stage_index += 1
+            safe_put(("stage", {"stage": stage, "index": stage_index}))
+
+        def worker() -> None:
+            try:
+                result, _timings = execute_ask(
+                    payload,
+                    prepared,
+                    request,
+                    on_stage=emit_stage,
+                    cancel_event=cancel_event,
+                )
+                if not cancel_event.is_set():
+                    safe_put(("result", result.model_dump(mode="json")))
+            except _RequestCancelled:
+                return
+            except HTTPException as exc:
+                if not cancel_event.is_set():
+                    code = exc.headers.get(QA_ERROR_HEADER) if exc.headers else None
+                    retry_after = (
+                        valid_retry_after(exc.headers.get("Retry-After"))
+                        if exc.headers
+                        else None
+                    )
+                    safe_put(
+                        (
+                            "error",
+                            {
+                                "status": exc.status_code,
+                                "code": code,
+                                "detail": exc.detail,
+                                "retry_after": retry_after,
+                            },
+                        )
+                    )
+            except Exception:
+                logger.exception("Unhandled error in /ask/stream worker")
+                if not cancel_event.is_set():
+                    safe_put(
+                        (
+                            "error",
+                            {
+                                "status": 500,
+                                "code": "internal_error",
+                                "detail": "处理请求时发生内部错误。",
+                                "retry_after": None,
+                            },
+                        )
+                    )
+            finally:
+                safe_put(None)
+
+        worker_thread = Thread(
+            target=worker,
+            name="paper-ask-stream",
+            daemon=True,
+        )
+        worker_thread.start()
+
+        async def event_stream():
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        cancel_event.set()
+                        break
+                    try:
+                        item = await wait_for(queue.get(), timeout=0.25)
+                    except TimeoutError:
+                        continue
+                    if item is None:
+                        break
+                    event_name, data = item
+                    yield _sse_event(event_name, data)
+            except (CancelledError, GeneratorExit):
+                cancel_event.set()
+                raise
+            finally:
+                cancel_event.set()
+
+        return _CancellableStreamingResponse(
+            event_stream(),
+            on_close=cancel_event.set,
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     return app
 

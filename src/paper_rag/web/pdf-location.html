@@ -37,7 +37,7 @@
   ::selection { background: #cfe0ff; color: #0b1f4d; }
   :focus-visible { outline: 2.5px solid var(--accent); outline-offset: 2px; }
   .top {
-    height: 54px;
+    height: 56px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -50,7 +50,11 @@
     display: inline-flex;
     align-items: center;
     gap: 10px;
-    font-size: 15.5px;
+    padding: 4px 12px 4px 5px;
+    border-radius: 999px;
+    background: rgb(255 255 255 / 0.06);
+    border: 1px solid var(--shell-border);
+    font-size: 14.5px;
     font-weight: 700;
     letter-spacing: -0.02em;
   }
@@ -59,18 +63,20 @@
     place-items: center;
     width: 28px;
     height: 28px;
-    border-radius: 7px;
+    border-radius: 999px;
     background: var(--accent);
     color: #fff;
   }
   .page-tag {
     display: inline-flex;
     align-items: center;
-    padding: 3px 10px;
+    height: 30px;
+    padding: 0 13px;
     border-radius: 999px;
     background: rgb(255 255 255 / 0.08);
     border: 1px solid var(--shell-border);
     font-size: 12.5px;
+    font-weight: 560;
     font-variant-numeric: tabular-nums;
   }
   main {
@@ -91,7 +97,7 @@
   .doc-meta { min-width: 0; flex: 1; }
   h1 {
     margin: 0 0 6px;
-    font-size: 22px;
+    font-size: 21px;
     font-weight: 700;
     letter-spacing: -0.02em;
     line-height: 1.3;
@@ -114,8 +120,8 @@
     align-items: center;
     gap: 6px;
     height: 36px;
-    padding: 0 14px;
-    border-radius: 8px;
+    padding: 0 18px;
+    border-radius: 999px;
     background: var(--accent);
     color: #fff;
     font-size: 13.5px;
@@ -130,8 +136,8 @@
     align-items: center;
     gap: 8px;
     height: 36px;
-    padding: 0 13px;
-    border-radius: 8px;
+    padding: 0 16px;
+    border-radius: 999px;
     border: 1px solid var(--border-strong);
     background: var(--surface);
     color: var(--ink);
@@ -139,9 +145,10 @@
     font-weight: 550;
     cursor: pointer;
     user-select: none;
-    transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out);
+    transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), transform 140ms var(--ease-out);
   }
   .magnify:hover { background: var(--surface-subtle); }
+  .magnify:active { transform: scale(0.97); }
   .magnify:has(input:checked) {
     background: var(--accent-soft);
     border-color: #b8ccf6;
@@ -152,7 +159,7 @@
     overflow: auto;
     padding: 18px;
     border: 1px solid var(--border);
-    border-radius: 14px;
+    border-radius: 20px;
     background: var(--surface-subtle);
     box-shadow: 0 1px 2px rgb(15 23 42 / 0.04), 0 6px 20px rgb(15 23 42 / 0.05);
     scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
@@ -169,7 +176,7 @@
     margin: 0 auto;
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 14px;
     overflow: hidden;
     box-shadow: 0 2px 10px rgb(15 23 42 / 0.06);
   }
@@ -186,17 +193,23 @@
     background: rgb(37 84 199 / 0.16);
     pointer-events: none;
   }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+    }
+  }
 </style>
 </head>
 <body>
 <header class="top">
   <div class="brand">
     <span class="mark" aria-hidden="true">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
       </svg>
     </span>
-    PaperPilot · 表格行定位
+    <span>PaperPilot · 表格行定位</span>
   </div>
   <span class="page-tag">第 $page 页</span>
 </header>

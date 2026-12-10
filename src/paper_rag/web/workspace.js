@@ -1,5 +1,6 @@
 const get = (id) => document.getElementById(id);
 const selectionLimit = 8;
+const SVG_NS = "http://www.w3.org/2000/svg";
 const state = {
   papers: [], displayedPapers: [], selected: new Set(), loaded: false,
   listError: "", uploading: false, asking: false,
@@ -15,6 +16,11 @@ let readingPanel = null;
 let notebookState = null;
 let topicSession = null;
 let topicListRequest = 0;
+let askAbortController = null;
+let sourcePaneState = {
+  open: false, paperId: null, title: "", page: null,
+  url: "", isTable: false, opener: null, savingPage: false,
+};
 const noteEditors = new Map();
 const topicEditors = new Map();
 const liveHistoryIds = new Set();
@@ -27,12 +33,48 @@ function element(tag, value, className) {
   return node;
 }
 
-function paperPdfLink(paperId, label, page, locationUrl) {
+function setSvgPaths(svg, specs) {
+  if (!svg) return;
+  const nodes = specs.map((spec) => {
+    const node = document.createElementNS(SVG_NS, spec.tag || "path");
+    for (const [key, val] of Object.entries(spec)) {
+      if (key !== "tag") node.setAttribute(key, val);
+    }
+    return node;
+  });
+  svg.replaceChildren(...nodes);
+}
+
+function paperPdfLink(paperId, label, page, locationUrl, options = {}) {
   const link = element("a", label);
+  const resolvedPage = page ? Number(page) : null;
   link.href = locationUrl || `/papers/${encodeURIComponent(paperId)}/pdf`;
-  if (page && !locationUrl) link.hash = `page=${encodeURIComponent(page)}`;
+  if (resolvedPage && !locationUrl) link.hash = `page=${encodeURIComponent(resolvedPage)}`;
   link.target = "_blank";
   link.rel = "noopener";
+  if (options.split) {
+    link.dataset.splitSource = "1";
+    link.dataset.paperId = paperId || "";
+    if (resolvedPage) link.dataset.page = String(resolvedPage);
+    if (locationUrl) link.dataset.locationUrl = locationUrl;
+    if (options.paperTitle) link.dataset.paperTitle = options.paperTitle;
+    link.addEventListener("click", (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) {
+        return;
+      }
+      event.preventDefault();
+      const title = options.paperTitle
+        || state.papers.find((item) => item.paper_id === paperId)?.title
+        || "原文对照";
+      openSourcePane({
+        paperId,
+        title,
+        page: resolvedPage,
+        locationUrl: locationUrl || null,
+        opener: link,
+      });
+    });
+  }
   return link;
 }
 
@@ -53,6 +95,122 @@ function syncLibraryReadingPage(paperId, page) {
   if (link) syncPaperPdfLink(link, paper);
 }
 
+function openSourcePane({ paperId, title, page, locationUrl, opener = null }) {
+  const safePaperId = paperId || "";
+  const resolvedPage = page && Number.isFinite(Number(page)) ? Number(page) : null;
+  const targetUrl = locationUrl || (resolvedPage
+    ? `/papers/${encodeURIComponent(safePaperId)}/pdf#page=${encodeURIComponent(resolvedPage)}`
+    : `/papers/${encodeURIComponent(safePaperId)}/pdf`);
+
+  sourcePaneState = {
+    open: true,
+    paperId: safePaperId,
+    title: title || "原文对照",
+    page: resolvedPage,
+    url: targetUrl,
+    isTable: Boolean(locationUrl),
+    opener,
+    savingPage: false,
+  };
+
+  get("source-pane-title").textContent = sourcePaneState.title;
+  const pageBadge = get("source-pane-page");
+  if (resolvedPage) {
+    pageBadge.textContent = `第 ${resolvedPage} 页`;
+    pageBadge.hidden = false;
+  } else {
+    pageBadge.textContent = "";
+    pageBadge.hidden = true;
+  }
+
+  const kindBadge = get("source-pane-kind");
+  if (locationUrl) {
+    kindBadge.textContent = "表格行定位";
+    kindBadge.hidden = false;
+  } else {
+    kindBadge.textContent = "";
+    kindBadge.hidden = true;
+  }
+
+  const setReadingBtn = get("split-set-reading-page");
+  setReadingBtn.hidden = !(safePaperId && resolvedPage);
+  setReadingBtn.disabled = false;
+
+  const feedback = get("split-reading-feedback");
+  feedback.textContent = "";
+  feedback.classList.remove("error");
+  feedback.hidden = true;
+
+  get("split-open-tab").href = targetUrl;
+
+  const frame = get("source-frame");
+  const prevSrc = frame.getAttribute("src") || "";
+  if (prevSrc && prevSrc.split("#")[0] === targetUrl.split("#")[0] && targetUrl.includes("#")) {
+    frame.src = "about:blank";
+  }
+  frame.src = targetUrl;
+
+  get("source-pane").hidden = false;
+  get("workspace-layout").classList.add("has-source-pane");
+
+  const toggle = get("toggle-source-pane");
+  if (toggle) {
+    toggle.hidden = false;
+    toggle.setAttribute("aria-expanded", "true");
+    toggle.classList.add("is-active");
+    toggle.textContent = "收起对照";
+  }
+}
+
+function closeSourcePane({ restoreFocus = true } = {}) {
+  sourcePaneState.open = false;
+  const frame = get("source-frame");
+  if (frame) {
+    frame.src = "about:blank";
+    if (typeof frame.cloneNode === "function" && typeof frame.replaceWith === "function") {
+      // Force Chromium/Electron PDF MimeHandlerViewGuest to detach immediately on hide.
+      const blankFrame = frame.cloneNode(false);
+      blankFrame.removeAttribute("src");
+      frame.replaceWith(blankFrame);
+    }
+  }
+  get("source-pane").hidden = true;
+  get("workspace-layout").classList.remove("has-source-pane");
+
+  const toggle = get("toggle-source-pane");
+  if (toggle) {
+    toggle.hidden = !sourcePaneState.url;
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.classList.remove("is-active");
+    toggle.textContent = "对照分屏";
+  }
+
+  if (restoreFocus) {
+    const { opener } = sourcePaneState;
+    const target = opener?.isConnected && opener.getClientRects?.().length
+      ? opener
+      : get("question");
+    target?.focus();
+  }
+}
+
+function formatRetryAfterMessage(retryAfter) {
+  const raw = retryAfter == null ? "" : String(retryAfter).trim();
+  if (!raw) return "模型服务达到请求限额，请稍后重试。";
+  const now = Date.now();
+  const retryAt = /^\d{1,10}$/.test(raw)
+    ? now + Number(raw) * 1000
+    : Date.parse(raw);
+  if (retryAt > now) {
+    const time = new Date(retryAt).toLocaleString("zh-CN", {
+      month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+      second: "2-digit", hour12: false,
+    });
+    return `模型服务达到请求限额，${time} 后可重试。`;
+  }
+  return "模型服务达到请求限额，请稍后重试。";
+}
+
 async function request(path, options) {
   const response = await fetch(path, options);
   if (response.status === 204) return null;
@@ -60,16 +218,9 @@ async function request(path, options) {
   if (!response.ok) {
     if (response.status === 429) {
       const retryAfter = response.headers.get("Retry-After");
-      const now = Date.now();
-      const retryAt = /^\d{1,10}$/.test(retryAfter ?? "")
-        ? now + Number(retryAfter) * 1000
-        : Date.parse(retryAfter ?? "");
-      if (retryAt > now) {
-        const time = new Date(retryAt).toLocaleString("zh-CN", {
-          month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
-          second: "2-digit", hour12: false,
-        });
-        throw new Error(`模型服务达到请求限额，${time} 后可重试。`);
+      const message = formatRetryAfterMessage(retryAfter);
+      if (retryAfter) {
+        throw Object.assign(new Error(message), { status: 429 });
       }
     }
     const detail = data?.detail;
@@ -82,34 +233,123 @@ async function request(path, options) {
   return data;
 }
 
+function shortModelName(name) {
+  return String(name || "").split(/[\\/]/).filter(Boolean).at(-1) || String(name || "");
+}
+
 function describeModel(model) {
-  const name = model.name.split(/[\\/]/).filter(Boolean).at(-1) || model.name;
+  const name = shortModelName(model.name);
   const connection = model.connection === "loopback" ? "本机连接" : "远程连接";
   return `${connection} · ${name}`;
 }
 
 function showModel(model) {
   const status = get("model-status");
-  const label = describeModel(model);
-  status.textContent = label;
-  status.title = label;
+  const retry = get("retry-model-health");
+  const hint = get("model-health-hint");
+  const shortName = shortModelName(model.name);
+  const fullLabel = describeModel(model);
+  status.textContent = `已就绪 · ${shortName}`;
+  status.title = `${fullLabel} · 已就绪`;
+  status.classList.add("is-ready");
+  status.classList.remove("is-unavailable", "is-error");
   status.classList.toggle("is-remote", model.connection !== "loopback");
-  status.classList.remove("is-error");
   status.hidden = false;
-  document.title = `PaperPilot · ${label}`;
+  if (retry) retry.hidden = true;
+  if (hint) {
+    hint.textContent = "";
+    hint.hidden = true;
+  }
+  document.title = `PaperPilot · ${fullLabel}`;
+}
+
+function showModelHealth(health) {
+  if (health?.ready) {
+    if (health.model) {
+      showModel(health.model);
+      return;
+    }
+    const status = get("model-status");
+    status.textContent = health.detail || "模型服务已就绪";
+    status.title = status.textContent;
+    status.classList.add("is-ready");
+    status.classList.remove("is-unavailable", "is-error", "is-remote");
+    status.hidden = false;
+    get("retry-model-health").hidden = true;
+    get("model-health-hint").hidden = true;
+    return;
+  }
+
+  const status = get("model-status");
+  const retry = get("retry-model-health");
+  const hint = get("model-health-hint");
+  const detailText = health?.detail || "模型服务未启动";
+  const modelSuffix = health?.model?.name ? ` · ${shortModelName(health.model.name)}` : "";
+  status.textContent = `${detailText}${modelSuffix}`;
+  status.title = [detailText, health?.hint].filter(Boolean).join(" — ");
+  status.classList.remove("is-ready", "is-remote", "is-error");
+  status.classList.add("is-unavailable");
+  status.hidden = false;
+
+  if (hint) {
+    if (health?.hint) {
+      hint.textContent = health.hint;
+      hint.title = health.hint;
+      hint.hidden = false;
+    } else {
+      hint.textContent = "";
+      hint.hidden = true;
+    }
+  }
+  if (retry) {
+    retry.hidden = false;
+    retry.disabled = false;
+  }
+  document.title = "PaperPilot · 论文问答";
 }
 
 async function refreshModel() {
+  const retry = get("retry-model-health");
+  if (retry) retry.disabled = true;
   try {
-    showModel(await request("/model"));
+    const health = await request("/model/health");
+    showModelHealth(health);
   } catch {
-    const status = get("model-status");
-    status.textContent = "无法读取模型配置";
-    status.classList.remove("is-remote");
-    status.classList.add("is-error");
-    status.hidden = false;
-    document.title = "PaperPilot · 论文问答";
+    showModelHealth({
+      ready: false,
+      status: "unavailable",
+      detail: "无法读取模型状态",
+      hint: "请检查服务状态后重试",
+    });
+  } finally {
+    if (retry && !retry.hidden) retry.disabled = false;
   }
+}
+
+function syncSendControl(count, scopeChanged) {
+  const send = get("send");
+  const label = get("send-label");
+  const icon = get("send-icon");
+  if (state.asking) {
+    send.type = "button";
+    send.disabled = false;
+    send.classList.add("is-stop");
+    send.setAttribute("aria-label", "停止生成");
+    if (label) label.textContent = "停止";
+    setSvgPaths(icon, [
+      { tag: "rect", x: "6", y: "6", width: "12", height: "12", rx: "2" },
+    ]);
+    return;
+  }
+  send.type = "submit";
+  send.disabled = count === 0 || scopeChanged || !get("question").value.trim();
+  send.classList.remove("is-stop");
+  send.removeAttribute("aria-label");
+  if (label) label.textContent = "发送";
+  setSvgPaths(icon, [
+    { d: "M12 19V5" },
+    { d: "m5 12 7-7 7 7" },
+  ]);
 }
 
 function syncSelection() {
@@ -138,7 +378,7 @@ function syncSelection() {
     (paper) => paper.status === "ready" && !state.selected.has(paper.paper_id),
   );
   get("clear").disabled = count === 0;
-  get("send").disabled = count === 0 || scopeChanged || state.asking || !get("question").value.trim();
+  syncSendControl(count, Boolean(scopeChanged));
   get("toggle-library").textContent = count ? `论文库 · ${count}` : "论文库";
 }
 
@@ -148,6 +388,163 @@ function matchesPaperTitle(title, query) {
   if (!/^[a-z]{2,}$/.test(query)) return false;
   const words = lowerTitle.match(/[\p{L}\p{N}]+/gu) || [];
   return words.map((word) => word[0]).join("").includes(query);
+}
+
+function closeInlinePanels(entry) {
+  for (const panel of entry.querySelectorAll(".paper-inline-panel")) {
+    panel.remove();
+  }
+}
+
+function openRenamePanel(entry, paper, titleSpan, trigger) {
+  const existing = entry.querySelector(".paper-rename-form");
+  if (existing) {
+    existing.remove();
+    return;
+  }
+  closeInlinePanels(entry);
+  const form = element("form", "", "paper-inline-panel paper-rename-form");
+  const input = element("input", "", "search paper-rename-input");
+  input.type = "text";
+  input.maxLength = 300;
+  input.required = true;
+  input.value = paper.title;
+  input.setAttribute("aria-label", "新的论文标题");
+  const save = element("button", "保存", "button button-primary");
+  save.type = "submit";
+  const cancel = element("button", "取消", "link-button link-button-subtle");
+  cancel.type = "button";
+
+  const close = () => {
+    form.remove();
+    trigger.focus();
+  };
+  cancel.addEventListener("click", close);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    }
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const nextTitle = input.value.trim();
+    if (!nextTitle || save.disabled) return;
+    save.disabled = true;
+    input.disabled = true;
+    try {
+      const updated = await request(`/papers/${encodeURIComponent(paper.paper_id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: nextTitle }),
+      });
+      paper.title = updated.title;
+      if (notebookState?.paperId === paper.paper_id) {
+        get("notebook-title").textContent = updated.title;
+      }
+      if (sourcePaneState.paperId === paper.paper_id) {
+        sourcePaneState.title = updated.title;
+        get("source-pane-title").textContent = updated.title;
+      }
+      if (topicSession?.picked) {
+    topicSession.picked.delete(paperId);
+  }
+  if (topicSession?.papers) {
+        const match = topicSession.papers.find((item) => item.paper_id === paper.paper_id);
+        if (match) match.title = updated.title;
+        if (readingPanel === "topics") renderTopicPapers(topicSession);
+      }
+      uploadNote(`已重命名 · ${updated.title}`);
+      renderPapers();
+    } catch (error) {
+      save.disabled = false;
+      input.disabled = false;
+      uploadNote(error.message, true);
+    }
+  });
+
+  form.append(input, save, cancel);
+  entry.append(form);
+  input.focus();
+  input.select?.();
+}
+
+function handlePaperDeleted(paperId, paperTitle) {
+  state.papers = state.papers.filter((item) => item.paper_id !== paperId);
+  state.selected.delete(paperId);
+  noteEditors.delete(paperId);
+  state.activeImports.delete(paperId);
+  state.selectAfterImport.delete(paperId);
+
+  if (state.followUp?.paperIds.includes(paperId)) {
+    setFollowUp(null);
+  }
+  if (notebookState?.paperId === paperId) {
+    notebookState = null;
+    setReadingPanel(null);
+  }
+  if (sourcePaneState.paperId === paperId) {
+    sourcePaneState.paperId = null;
+    sourcePaneState.url = "";
+    closeSourcePane({ restoreFocus: false });
+  }
+  if (topicSession?.picked) {
+    topicSession.picked.delete(paperId);
+  }
+  if (topicSession?.papers) {
+    const before = topicSession.papers.length;
+    topicSession.papers = topicSession.papers.filter((item) => item.paper_id !== paperId);
+    if (topicSession.papers.length !== before && readingPanel === "topics") {
+      renderTopicPapers(topicSession);
+    }
+  }
+  uploadNote(`已永久删除 · ${paperTitle}`);
+  renderPapers();
+}
+
+function openDeletePanel(entry, paper, trigger) {
+  const existing = entry.querySelector(".paper-delete-confirm");
+  if (existing) {
+    existing.remove();
+    return;
+  }
+  closeInlinePanels(entry);
+  const panel = element("div", "", "paper-inline-panel paper-delete-confirm");
+  panel.setAttribute("role", "group");
+  panel.setAttribute("aria-label", `确认删除 ${paper.title}`);
+  const notice = element("span", `确认永久删除「${paper.title}」及其索引？`, "paper-confirm-text");
+  const confirmBtn = element("button", "确认删除", "button button-danger paper-delete-confirm-btn");
+  confirmBtn.type = "button";
+  const cancelBtn = element("button", "取消", "link-button link-button-subtle paper-delete-cancel-btn");
+  cancelBtn.type = "button";
+
+  const close = () => {
+    panel.remove();
+    trigger.focus();
+  };
+  cancelBtn.addEventListener("click", close);
+  panel.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+    }
+  });
+  confirmBtn.addEventListener("click", async () => {
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    try {
+      await request(`/papers/${encodeURIComponent(paper.paper_id)}`, { method: "DELETE" });
+      handlePaperDeleted(paper.paper_id, paper.title);
+    } catch (error) {
+      confirmBtn.disabled = false;
+      cancelBtn.disabled = false;
+      uploadNote(error.message, true);
+    }
+  });
+
+  panel.append(notice, confirmBtn, cancelBtn);
+  entry.append(panel);
+  confirmBtn.focus();
 }
 
 function renderPapers() {
@@ -171,6 +568,7 @@ function renderPapers() {
   }
   for (const paper of papers) {
     const entry = element("article", "", "paper-card");
+    entry.dataset.paperId = paper.paper_id;
     const label = element("label", "", "paper");
     const checkbox = element("input");
     const title = element("span", paper.title, "paper-title");
@@ -200,16 +598,25 @@ function renderPapers() {
     });
     label.append(checkbox, title);
     entry.append(label);
+
     const actions = element("div", "", "paper-actions");
     const pdfLink = paperPdfLink(paper.paper_id, "");
     pdfLink.id = `paper-source-${paper.paper_id}`;
     syncPaperPdfLink(pdfLink, paper);
     actions.append(pdfLink);
+
     const notebook = element("button", "笔记", "link-button");
     notebook.type = "button";
     notebook.setAttribute("aria-label", `查看笔记 · ${paper.title}`);
     notebook.addEventListener("click", () => showNotebook(paper.paper_id, paper.title, notebook));
     actions.append(notebook);
+
+    const renameBtn = element("button", "重命名", "link-button paper-secondary-action paper-rename-trigger");
+    renameBtn.type = "button";
+    renameBtn.setAttribute("aria-label", `重命名 · ${paper.title}`);
+    renameBtn.addEventListener("click", () => openRenamePanel(entry, paper, title, renameBtn));
+    actions.append(renameBtn);
+
     if (paper.status === "archived") {
       actions.append(paperAction(paper, "恢复", "restore"));
     } else {
@@ -218,6 +625,13 @@ function renderPapers() {
         paperAction(paper, "归档", "archive", "paper-secondary-action"),
       );
     }
+
+    const deleteBtn = element("button", "删除", "link-button link-button-danger paper-delete-trigger");
+    deleteBtn.type = "button";
+    deleteBtn.setAttribute("aria-label", `删除 · ${paper.title}`);
+    deleteBtn.addEventListener("click", () => openDeletePanel(entry, paper, deleteBtn));
+    actions.append(deleteBtn);
+
     entry.append(actions);
     list.append(entry);
   }
@@ -386,6 +800,23 @@ function message(speaker, text, className) {
   return { item, body };
 }
 
+function renderStreamStage(body, stageName, seenStages) {
+  if (stageName && seenStages[seenStages.length - 1] !== stageName) {
+    seenStages.push(stageName);
+  }
+  const container = element("div", "", "stream-stages");
+  container.setAttribute("role", "status");
+  for (const [index, name] of seenStages.entries()) {
+    const isActive = index === seenStages.length - 1;
+    const pill = element("span", "", `stage-pill ${isActive ? "is-active" : "is-done"}`);
+    const dot = element("span", "", "stage-dot");
+    dot.setAttribute("aria-hidden", "true");
+    pill.append(dot, name);
+    container.append(pill);
+  }
+  body.replaceChildren(container);
+}
+
 function bookmarkControl(historyId, evidenceId) {
   const controls = element("div", "", "bookmark-control");
   const save = element("button", "收藏引用", "link-button");
@@ -438,16 +869,25 @@ function showCitations(item, citations, historyId) {
       element("p", citation.text || "", isTable ? "table-row" : ""),
     );
     if (citation.paper_id) {
-      const pdfLabel = page ? `打开 PDF 第 ${page} 页 ↗` : "打开 PDF ↗";
+      const pdfLabel = page ? `第 ${page} 页` : "打开原文";
       const actions = element("div", "", "source-actions");
       if (locationUrl) {
-        actions.append(paperPdfLink(citation.paper_id, "定位表格行 ↗", page, locationUrl));
+        actions.append(paperPdfLink(
+          citation.paper_id, "定位表格行", page, locationUrl,
+          { split: true, paperTitle: title },
+        ));
       }
-      actions.append(paperPdfLink(citation.paper_id, pdfLabel, page));
+      actions.append(paperPdfLink(
+        citation.paper_id, pdfLabel, page, null,
+        { split: true, paperTitle: title },
+      ));
       if (historyId) actions.append(bookmarkControl(historyId, id));
       details.append(actions);
     }
-    references.set(id, { details, label, page, paperId: citation.paper_id, isTable, locationUrl });
+    references.set(id, {
+      details, label, page, paperId: citation.paper_id,
+      paperTitle: title, isTable, locationUrl,
+    });
     list.append(details);
   }
   item.append(list);
@@ -468,7 +908,13 @@ function showAnswer(item, body, result, historyId) {
         const caption = element("figcaption", "", "claim-source");
         caption.append(referenceButton(evidence_id, source?.details));
         if (source?.paperId) {
-          const sourceLink = paperPdfLink(source.paperId, `${source.label} ↗`, source.page, source.locationUrl);
+          const sourceLink = paperPdfLink(
+            source.paperId,
+            source.locationUrl ? `${source.label} · 定位表格行` : source.label,
+            source.page,
+            source.locationUrl,
+            { split: true, paperTitle: source.paperTitle },
+          );
           if (source.locationUrl) sourceLink.setAttribute("aria-label", `${source.label}，定位原文行`);
           caption.append(sourceLink);
         } else if (source) {
@@ -535,7 +981,11 @@ function bookmarkItem(bookmark, session = null) {
   const label = [`第 ${citation.page_number} 页`, citation.kind === "table" && "表格行",
     citation.ocr && "OCR 转录"].filter(Boolean).join(" · ");
   header.append(paperPdfLink(
-    citation.paper_id, `打开原文 · ${label} ↗`, citation.page_number, citation.location_url,
+    citation.paper_id,
+    citation.location_url ? `定位表格行 · ${label}` : `对照原文 · ${label}`,
+    citation.page_number,
+    citation.location_url,
+    { split: true, paperTitle: citation.paper_title },
   ));
   const question = element("details", "", "feedback");
   question.append(element("summary", "来源问题"), element("p", bookmark.question));
@@ -587,7 +1037,6 @@ async function loadNotebook(session, older = false) {
       bookmarks.append(...items);
     } else {
       bookmarks.replaceChildren(...items);
-      // A note save can finish while a refresh is in flight.
       if (page.note.version >= (session.editor.saved?.version || 0)) {
         applyNoteSnapshot(session.editor, page.note);
       }
@@ -875,7 +1324,10 @@ function renderTopicEvidence(editor) {
       continue;
     }
     const { citation } = source;
-    const link = paperPdfLink(citation.paper_id, match[0], citation.page_number, citation.location_url);
+    const link = paperPdfLink(
+      citation.paper_id, match[0], citation.page_number, citation.location_url,
+      { split: true, paperTitle: citation.paper_title },
+    );
     link.title = `${citation.paper_title} · 第 ${citation.page_number} 页`;
     text.append(link);
     cited.set(number, source);
@@ -992,7 +1444,11 @@ function topicSearchHit(hit, query) {
   if (hit.page_number) {
     const place = `第 ${hit.page_number} 页${hit.location_url ? " · 表格行" : ""}`;
     row.append(paperPdfLink(
-      hit.paper_id, `打开原文 · ${place} ↗`, hit.page_number, hit.location_url,
+      hit.paper_id,
+      hit.location_url ? `定位表格行 · ${place}` : `对照原文 · ${place}`,
+      hit.page_number,
+      hit.location_url,
+      { split: true, paperTitle: hit.title },
     ));
   } else {
     const open = element("button", hit.kind === "summary" ? "打开小结" : "打开笔记", "link-button");
@@ -1230,6 +1686,65 @@ async function changeTopicPapers(session, removed = null) {
   }
 }
 
+get("retry-model-health")?.addEventListener("click", () => { void refreshModel(); });
+get("toggle-source-pane")?.addEventListener("click", () => {
+  const pane = get("source-pane");
+  if (pane.hidden && sourcePaneState.url) {
+    sourcePaneState.open = true;
+    pane.hidden = false;
+    get("workspace-layout").classList.add("has-source-pane");
+    const toggle = get("toggle-source-pane");
+    if (toggle) {
+      toggle.setAttribute("aria-expanded", "true");
+      toggle.classList.add("is-active");
+      toggle.textContent = "收起对照";
+    }
+  } else {
+    closeSourcePane({ restoreFocus: false });
+  }
+});
+get("close-source-pane")?.addEventListener("click", () => closeSourcePane({ restoreFocus: true }));
+get("split-set-reading-page")?.addEventListener("click", async () => {
+  const { paperId, page, savingPage } = sourcePaneState;
+  if (!paperId || !page || savingPage) return;
+  const button = get("split-set-reading-page");
+  const feedback = get("split-reading-feedback");
+  sourcePaneState.savingPage = true;
+  button.disabled = true;
+  feedback.textContent = "正在保存…";
+  feedback.classList.remove("error");
+  feedback.hidden = false;
+  try {
+    const result = await request(`/papers/${encodeURIComponent(paperId)}/reading-position`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page_number: page }),
+    });
+    const savedPage = result.page_number;
+    syncLibraryReadingPage(paperId, savedPage);
+    if (noteEditors.has(paperId)) {
+      const editor = noteEditors.get(paperId);
+      editor.position.saved = savedPage;
+      editor.position.draft = String(savedPage ?? "");
+      editor.position.notice = savedPage ? `已设为第 ${savedPage} 页` : "已清除页码";
+      editor.position.error = false;
+      if (notebookState?.paperId === paperId) {
+        syncReadingPosition(notebookState, true);
+      }
+    }
+    feedback.textContent = `已设为第 ${savedPage} 页`;
+    feedback.classList.remove("error");
+    feedback.hidden = false;
+  } catch (error) {
+    feedback.textContent = `设置失败：${error.message}`;
+    feedback.classList.add("error");
+    feedback.hidden = false;
+  } finally {
+    sourcePaneState.savingPage = false;
+    button.disabled = false;
+  }
+});
+
 get("toggle-topics").addEventListener("click", showTopicList);
 get("topic-back").addEventListener("click", showTopicList);
 get("toggle-topic-search").addEventListener("click", () => setTopicSearch(get("topic-search").hidden, true));
@@ -1375,8 +1890,8 @@ function showPaperScope(node, papers) {
 }
 
 function syncLiveQuestions() {
-  for (const message of get("messages").children) {
-    message.hidden = Boolean(state.askTopic && message.dataset.topicId !== String(state.askTopic.id));
+  for (const messageNode of get("messages").children) {
+    messageNode.hidden = Boolean(state.askTopic && messageNode.dataset.topicId !== String(state.askTopic.id));
   }
 }
 
@@ -1650,17 +2165,114 @@ questionInput.addEventListener("input", syncSelection);
 questionInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
+    if (state.asking) return;
     get("ask").requestSubmit();
   }
 });
+
+get("send").addEventListener("click", () => {
+  if (state.asking && askAbortController) {
+    askAbortController.abort();
+  }
+});
+
+function parseSseFrame(rawFrame) {
+  let eventName = "message";
+  const dataLines = [];
+  for (const line of rawFrame.split("\n")) {
+    if (!line || line.startsWith(":")) continue;
+    if (line.startsWith("event:")) {
+      eventName = line.slice(6).trim();
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.startsWith("data: ") ? line.slice(6) : line.slice(5));
+    }
+  }
+  if (!dataLines.length) return null;
+  return { event: eventName, data: dataLines.join("\n") };
+}
+
+async function consumeAskStream(response, onStage) {
+  let terminalResult = null;
+
+  const processFrame = (rawFrame) => {
+    const parsed = parseSseFrame(rawFrame);
+    if (!parsed) return;
+    let payload = null;
+    try {
+      payload = JSON.parse(parsed.data);
+    } catch {
+      payload = null;
+    }
+    if (parsed.event === "stage" && payload?.stage) {
+      onStage(payload.stage);
+    } else if (parsed.event === "result" && payload) {
+      terminalResult = payload;
+    } else if (parsed.event === "error") {
+      if (payload?.status === 429) {
+        throw Object.assign(
+          new Error(formatRetryAfterMessage(payload.retry_after)),
+          { status: 429 },
+        );
+      }
+      throw Object.assign(
+        new Error(payload?.detail || "模型服务调用失败，请稍后重试。"),
+        { status: payload?.status },
+      );
+    }
+  };
+
+  if (!response.body || typeof response.body.getReader !== "function") {
+    const text = (await response.text()).replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+    for (const chunk of text.split("\n\n")) {
+      if (chunk.trim()) processFrame(chunk);
+    }
+    if (!terminalResult) {
+      throw new Error("连接意外中断，未收到完整回答。");
+    }
+    return terminalResult;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const drainFrames = () => {
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      if (frame.trim()) processFrame(frame);
+      boundary = buffer.indexOf("\n\n");
+    }
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      buffer = (buffer + decoder.decode()).replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+      break;
+    }
+    buffer = (buffer + decoder.decode(value, { stream: true })).replaceAll("\r\n", "\n");
+    drainFrames();
+  }
+  drainFrames();
+  const tail = buffer.trim();
+  if (tail) processFrame(tail);
+  if (!terminalResult) {
+    throw new Error("连接意外中断，未收到完整回答。");
+  }
+  return terminalResult;
+}
+
 get("ask").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (state.asking) return;
   const question = questionInput.value.trim();
   const selectedPapers = state.papers.filter((paper) => state.selected.has(paper.paper_id));
   if (!question || !selectedPapers.length || get("send").disabled) return;
   const paperIds = selectedPapers.map((paper) => paper.paper_id);
   const followUp = state.followUp;
   const askTopic = state.askTopic;
+  const controller = new AbortController();
+  askAbortController = controller;
   state.asking = true;
   questionInput.value = "";
   setFollowUp(null);
@@ -1671,17 +2283,37 @@ get("ask").addEventListener("submit", async (event) => {
   const scope = element("p", "", "question-papers");
   showPaperScope(scope, selectedPapers);
   questionItem.append(scope);
-  const { item, body } = message("PaperPilot", `正在检索 ${paperIds.length} 篇论文…`, "assistant");
+  const { item, body } = message("PaperPilot", "", "assistant");
+  const seenStages = [];
+  renderStreamStage(body, "正在提交问题…", []);
   for (const node of [questionItem, item]) node.dataset.topicId = askTopic?.id ?? "";
   try {
-    const result = await request("/ask", {
+    const response = await fetch("/ask/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         question, paper_ids: paperIds, save_to_history: true,
         follow_up_to: followUp?.id, topic_id: askTopic?.id,
       }),
+      signal: controller.signal,
     });
+    if (!response.ok) {
+      const errData = await response.json().catch(() => null);
+      if (response.status === 429) {
+        const retryAfter = response.headers.get("Retry-After");
+        throw Object.assign(new Error(formatRetryAfterMessage(retryAfter)), { status: 429 });
+      }
+      const detail = errData?.detail;
+      const errMessage = Array.isArray(detail)
+        ? detail.map((entry) => entry.msg).filter(Boolean).join("，")
+        : typeof detail === "string" ? detail : "";
+      throw Object.assign(new Error(errMessage || `请求失败（${response.status}）`), { status: response.status });
+    }
+
+    const result = await consumeAskStream(response, (stageName) => {
+      renderStreamStage(body, stageName, seenStages);
+    });
+
     if (result.history_id) {
       liveHistoryIds.add(result.history_id);
       if (get("history-form").hidden) {
@@ -1708,13 +2340,21 @@ get("ask").addEventListener("submit", async (event) => {
       showModel(result.model);
     }
   } catch (error) {
-    body.textContent = `提问失败。${error.message}`;
-    body.classList.add("error");
+    if (error?.name === "AbortError") {
+      body.classList.remove("error");
+      body.replaceChildren(element("p", "已停止生成。", "stream-stopped"));
+    } else {
+      body.textContent = `提问失败。${error.message}`;
+      body.classList.add("error");
+    }
     if (!questionInput.value.trim() && !state.followUp && state.askTopic?.id === askTopic?.id) {
       questionInput.value = question;
       if (followUp) setFollowUp(followUp);
     }
   } finally {
+    if (askAbortController === controller) {
+      askAbortController = null;
+    }
     state.asking = false;
     syncSelection();
   }
