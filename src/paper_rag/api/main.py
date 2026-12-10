@@ -108,8 +108,14 @@ def create_app(
     upload_root: Path | None = None,
     *,
     process_imports: bool = True,
+    env_dir: Path | None = None,
 ) -> FastAPI:
-    runtime = AppRuntime(db_path=db_path, index_root=index_root, upload_root=upload_root)
+    runtime = AppRuntime(
+        db_path=db_path,
+        index_root=index_root,
+        upload_root=upload_root,
+        env_dir=env_dir,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):

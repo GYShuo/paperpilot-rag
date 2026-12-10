@@ -47,6 +47,7 @@ def test_workspace_routes_capsule_css_and_pdf_location_csp():
     client = TestClient(workspace_app)
 
     html = client.get("/workspace").text
+    assert 'id="source-frame"' not in html
     for expected in (
         "PaperPilot",
         "研究专题",
@@ -56,8 +57,16 @@ def test_workspace_routes_capsule_css_and_pdf_location_csp():
         'id="model-health"',
         'id="model-status"',
         'id="retry-model-health"',
+        'id="runtime-popover"',
+        'id="paper-sort"',
         'id="source-pane"',
-        'id="source-frame"',
+        'id="source-viewport"',
+        'id="source-canvas-stage"',
+        'id="source-page-image"',
+        'id="source-highlights"',
+        'id="source-prev-page"',
+        'id="source-next-page"',
+        'id="source-zoom-label"',
         'id="split-set-reading-page"',
         'id="split-open-tab"',
         'id="close-source-pane"',
@@ -89,6 +98,8 @@ def test_workspace_routes_capsule_css_and_pdf_location_csp():
     assert "--radius-pill: 999px;" in css
     assert ".layout.has-source-pane" in css
     assert "@media (max-width: 980px)" in css
+    assert "@media (max-width: 540px)" in css
+    assert ".runtime-popover" in css
     assert ".model-status.is-ready" in css
     assert ".model-status.is-unavailable" in css
     assert ".send.is-stop" in css
@@ -170,6 +181,7 @@ class FakeEvent {
     this.bubbles = Boolean(init.bubbles);
     this.cancelable = init.cancelable !== false;
     this.defaultPrevented = false;
+    this._stopped = false;
     this.target = init.target || null;
     this.currentTarget = null;
     this.key = init.key || "";
@@ -185,7 +197,9 @@ class FakeEvent {
   preventDefault() {
     if (this.cancelable) this.defaultPrevented = true;
   }
-  stopPropagation() {}
+  stopPropagation() {
+    this._stopped = true;
+  }
 }
 
 class FakeNode {
@@ -218,14 +232,22 @@ class FakeNode {
     this.type = this.tagName === "BUTTON" ? "submit" : "";
     this.tabIndex = -1;
     this.scrollTop = 0;
+    this.scrollLeft = 0;
     this.scrollHeight = 400;
     this.clientHeight = 400;
+    this.clientWidth = 400;
+    this._scrollToCalls = [];
     this.maxLength = 20000;
     this.selectionEnd = 0;
     this.validity = { valid: true };
     this.style = {};
     this._href = "";
     this._src = "";
+    this.complete = false;
+    this.naturalWidth = 0;
+    this.naturalHeight = 0;
+    this.onload = null;
+    this.onerror = null;
   }
   get id() {
     return this._attrs.id || "";
@@ -274,8 +296,34 @@ class FakeNode {
     return this._src || this._attrs.src || "";
   }
   set src(v) {
-    this._src = String(v);
-    this._attrs.src = String(v);
+    const val = String(v ?? "");
+    this._src = val;
+    if (val) this._attrs.src = val;
+    else delete this._attrs.src;
+    if (this.tagName === "IMG") {
+      this.complete = false;
+      this.naturalWidth = 0;
+      this.naturalHeight = 0;
+      if (val && val !== "about:blank") {
+        const scheduledSrc = val;
+        queueMicrotask(() => {
+          if (this._src !== scheduledSrc) return;
+          if (scheduledSrc.includes("error=1")) {
+            this.complete = true;
+            this.naturalWidth = 0;
+            this.naturalHeight = 0;
+            if (typeof this.onerror === "function") this.onerror(new FakeEvent("error"));
+            this.dispatchEvent(new FakeEvent("error"));
+          } else {
+            this.complete = true;
+            this.naturalWidth = 1200;
+            this.naturalHeight = 1600;
+            if (typeof this.onload === "function") this.onload(new FakeEvent("load"));
+            this.dispatchEvent(new FakeEvent("load"));
+          }
+        });
+      }
+    }
   }
   get isConnected() {
     let cur = this;
@@ -308,6 +356,7 @@ class FakeNode {
     else if (k === "hidden") this.hidden = true;
     else if (k === "disabled") this.disabled = true;
     else if (k === "type") this.type = v;
+    else if (k === "value") this._value = v;
     else if (k === "href") this.href = v;
     else if (k === "src") this.src = v;
     else if (k.startsWith("data-")) {
@@ -325,6 +374,14 @@ class FakeNode {
     delete this._attrs[name];
     if (name === "hidden") this.hidden = false;
     if (name === "disabled") this.disabled = false;
+    if (name === "src") {
+      this._src = "";
+      if (this.tagName === "IMG") {
+        this.complete = false;
+        this.naturalWidth = 0;
+        this.naturalHeight = 0;
+      }
+    }
   }
   append(...nodes) {
     for (const n of nodes) {
@@ -363,21 +420,44 @@ class FakeNode {
   remove() {
     if (this.parentNode) this.parentNode._removeChild(this);
   }
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(fn);
   }
+  removeEventListener(type, fn) {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx !== -1) list.splice(idx, 1);
+  }
   dispatchEvent(event) {
     event.target = event.target || this;
     let cur = this;
+    let reachedDocEl = false;
     while (cur) {
+      if (cur === this.ownerDocument?.documentElement) reachedDocEl = true;
       event.currentTarget = cur;
       const list = cur.listeners.get(event.type) || [];
       for (const fn of [...list]) {
         fn.call(cur, event);
       }
-      if (!event.bubbles) break;
+      if (!event.bubbles || event._stopped) break;
       cur = cur.parentNode;
+    }
+    if (event.bubbles && !event._stopped && reachedDocEl && this.ownerDocument) {
+      event.currentTarget = this.ownerDocument;
+      const docList = this.ownerDocument.listeners.get(event.type) || [];
+      for (const fn of [...docList]) {
+        fn.call(this.ownerDocument, event);
+      }
     }
     return !event.defaultPrevented;
   }
@@ -407,7 +487,32 @@ class FakeNode {
     this._value = cur.slice(0, start) + text + cur.slice(end);
     this.selectionEnd = start + text.length;
   }
+  scrollTo(optsOrX, y) {
+    if (optsOrX && typeof optsOrX === "object") {
+      if (Number.isFinite(optsOrX.top)) this.scrollTop = optsOrX.top;
+      if (Number.isFinite(optsOrX.left)) this.scrollLeft = optsOrX.left;
+      this._scrollToCalls.push(optsOrX);
+    } else {
+      if (Number.isFinite(optsOrX)) this.scrollLeft = optsOrX;
+      if (Number.isFinite(y)) this.scrollTop = y;
+      this._scrollToCalls.push({ left: optsOrX, top: y });
+    }
+  }
   getBoundingClientRect() {
+    if (this.classList.contains("source-highlight-mark")) {
+      const topPct = parseFloat(this.style.top || "0") || 0;
+      const leftPct = parseFloat(this.style.left || "0") || 0;
+      const widthPct = parseFloat(this.style.width || "10") || 10;
+      const heightPct = parseFloat(this.style.height || "4") || 4;
+      const stageW = 1000;
+      const stageH = 1400;
+      return {
+        top: (topPct / 100) * stageH,
+        left: (leftPct / 100) * stageW,
+        width: (widthPct / 100) * stageW,
+        height: (heightPct / 100) * stageH,
+      };
+    }
     return { top: 0, left: 0, width: 100, height: 24 };
   }
   getClientRects() {
@@ -469,10 +574,11 @@ function _matches(el, selector) {
   if (sel.startsWith(":scope > ")) sel = sel.slice(9).trim();
   if (sel === ":not([hidden])") return !el.hidden;
   if (sel.startsWith(".")) {
-    const parts = sel.slice(1).split("[");
-    const cls = parts[0];
-    if (!el.classList.contains(cls)) return false;
-    if (parts[1] === "open]") return Boolean(el.open);
+    const [clsPart, attrPart] = sel.slice(1).split("[");
+    for (const cls of clsPart.split(".")) {
+      if (cls && !el.classList.contains(cls)) return false;
+    }
+    if (attrPart === "open]") return Boolean(el.open);
     return true;
   }
   const attrMatch = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
@@ -489,9 +595,29 @@ class FakeDocument {
     this.title = "";
     this.activeElement = null;
     this.ids = new Map();
+    this.listeners = new Map();
     this.documentElement = new FakeNode("html", this);
     this.body = new FakeNode("body", this);
     this.documentElement.append(this.body);
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx !== -1) list.splice(idx, 1);
+  }
+  dispatchEvent(event) {
+    event.target = event.target || this;
+    event.currentTarget = this;
+    const list = this.listeners.get(event.type) || [];
+    for (const fn of [...list]) {
+      fn.call(this, event);
+    }
+    return !event.defaultPrevented;
   }
   _indexId(node) {
     if (node.id) this.ids.set(node.id, node);
@@ -531,7 +657,16 @@ function parseHtmlIntoDocument(markup) {
       while (stack.length > 1 && stack[stack.length - 1].tagName.toLowerCase() !== closing) {
         stack.pop();
       }
-      if (stack.length > 1) stack.pop();
+      if (stack.length > 1) {
+        const popped = stack.pop();
+        if (popped.tagName === "SELECT" && !("value" in popped._attrs)) {
+          const opts = popped.children.filter((c) => c.tagName === "OPTION");
+          const selectedOpt = opts.find((o) => "selected" in o._attrs) || opts[0];
+          if (selectedOpt) {
+            popped._value = "value" in selectedOpt._attrs ? selectedOpt._attrs.value : selectedOpt.textContent;
+          }
+        }
+      }
     } else if (m[2]) {
       const tag = m[2].toLowerCase();
       if (tag === "script") {
@@ -650,6 +785,51 @@ let papersDb = [
 ];
 let importsDb = [];
 let askMode = "abortable";
+let runtimeState = {
+  active_profile_id: "default",
+  profiles: [
+    {
+      id: "default",
+      label: "默认配置 (.env)",
+      filename: ".env",
+      model: "mlx-community/Qwen3-32B",
+      connection: "loopback",
+      api_mode: "mlx",
+      configured: true,
+      active: true,
+      detail: null,
+    },
+    {
+      id: "groq",
+      label: "Groq (.env.groq)",
+      filename: ".env.groq",
+      model: "llama-3.3-70b-versatile",
+      connection: "remote",
+      api_mode: "openai",
+      configured: true,
+      active: false,
+      detail: null,
+    },
+  ],
+  health: {
+    ready: true,
+    status: "ready",
+    model: { name: "mlx-community/Qwen3-32B", connection: "loopback" },
+    detail: "模型服务已就绪",
+    hint: null,
+  },
+  retrieval: {
+    embedding_model: "BAAI/bge-base-en-v1.5",
+    reranker_enabled: false,
+    reranker_model: "cross-encoder/ms-marco-MiniLM-L-6-v2",
+    reranker_top_n: 12,
+    reranker_allow_fallback: true,
+    reranker_presets: [
+      { id: "cross-encoder/ms-marco-MiniLM-L-6-v2", label: "MiniLM-L-6-v2（轻量快速 · ~90 MB）" },
+      { id: "BAAI/bge-reranker-base", label: "bge-reranker-base（高精度 · ~1.1 GB）" },
+    ],
+  },
+};
 
 const fakeFetch = async (url, options = {}) => {
   const method = (options.method || "GET").toUpperCase();
@@ -658,6 +838,80 @@ const fakeFetch = async (url, options = {}) => {
   if (url === "/model/health") {
     const next = healthSequence.length > 1 ? healthSequence.shift() : healthSequence[0];
     return jsonResponse(next);
+  }
+  if ((url === "/model/runtime" || url === "/model/runtime?probe=true") && method === "GET") {
+    return jsonResponse(structuredClone(runtimeState));
+  }
+  if (url === "/model/runtime" && method === "PUT") {
+    const parsed = JSON.parse(options.body);
+    if (parsed.profile_id) {
+      runtimeState.active_profile_id = parsed.profile_id;
+      for (const profile of runtimeState.profiles) {
+        profile.active = profile.id === parsed.profile_id;
+      }
+      const active = runtimeState.profiles.find((p) => p.active);
+      if (active) {
+        runtimeState.health = {
+          ready: true,
+          status: "ready",
+          model: { name: active.model, connection: active.connection },
+          detail: "模型服务已就绪",
+          hint: null,
+        };
+      }
+    }
+    if (parsed.reranker_enabled !== undefined) {
+      runtimeState.retrieval.reranker_enabled = Boolean(parsed.reranker_enabled);
+    }
+    if (parsed.reranker_model !== undefined) {
+      runtimeState.retrieval.reranker_model = parsed.reranker_model;
+    }
+    if (parsed.reranker_top_n !== undefined) {
+      runtimeState.retrieval.reranker_top_n = parsed.reranker_top_n;
+    }
+    return jsonResponse(structuredClone(runtimeState));
+  }
+  const locateMatch = url.match(/^\/papers\/([^/]+)\/pages\/(\d+)\/locate(?:\?(.*))?$/);
+  if (locateMatch && method === "GET") {
+    const paperId = decodeURIComponent(locateMatch[1]);
+    const pageNum = Number(locateMatch[2]);
+    const params = new URLSearchParams(locateMatch[3] || "");
+    const quote = params.get("quote") || "";
+    const box = params.get("box") || "";
+    let strategy = "none";
+    let matches = [];
+    if (box) {
+      const [left, top, right, bottom] = box.split(",").map(Number);
+      strategy = "box";
+      matches = [{ left, top, right, bottom }];
+    } else if (quote) {
+      strategy = "exact";
+      matches = quote === "enrolled 28 participants"
+        ? [{ left: 0.12, top: 0.60, right: 0.68, bottom: 0.65 }]
+        : [{ left: 0.15, top: 0.25, right: 0.72, bottom: 0.30 }];
+    }
+    return jsonResponse({
+      paper_id: paperId,
+      page: pageNum,
+      page_count: 8,
+      width: 612,
+      height: 792,
+      strategy,
+      matches,
+    });
+  }
+  const refreshMetaMatch = url.match(/^\/papers\/([^/]+)\/refresh-metadata$/);
+  if (refreshMetaMatch && method === "POST") {
+    const paperId = decodeURIComponent(refreshMetaMatch[1]);
+    const p = papersDb.find((x) => x.paper_id === paperId);
+    if (p) {
+      p.title = "Refreshed Paper Title";
+      p.authors = "Alice Smith, Bob Lee";
+      p.year = 2025;
+      p.page_count = 10;
+      p.abstract = "Refreshed abstract summarizing the paper.";
+    }
+    return jsonResponse(structuredClone(p));
   }
   if (url === "/papers?include_archived=true") {
     return jsonResponse(structuredClone(papersDb));
@@ -963,7 +1217,10 @@ try {
 
   const layout = doc.getElementById("workspace-layout");
   const sourcePane = doc.getElementById("source-pane");
-  const sourceFrame = doc.getElementById("source-frame");
+  const sourcePageImage = doc.getElementById("source-page-image");
+  const sourceHighlights = doc.getElementById("source-highlights");
+  const sourceViewport = doc.getElementById("source-viewport");
+  const sourceCanvasStage = doc.getElementById("source-canvas-stage");
   assert.equal(sourcePane.hidden, true);
   assert.equal(layout.classList.contains("has-source-pane"), false);
 
@@ -978,25 +1235,76 @@ try {
   assert.equal(sourcePane.hidden, true);
   assert.equal(modClick.defaultPrevented, false);
 
-  // Normal click on page 2 citation opens split pane
+  // Normal click on page 2 citation opens split pane with page image & quote highlight
   splitLinks[0].click();
   assert.equal(sourcePane.hidden, false);
   assert.equal(layout.classList.contains("has-source-pane"), true);
-  assert.equal(sourceFrame.src, "/papers/p1/pdf#page=2");
+  assert.equal(sourcePageImage.getAttribute("src"), "/papers/p1/pages/2/image?scale=2");
   assert.equal(doc.getElementById("source-pane-page").textContent, "第 2 页");
   assert.equal(doc.getElementById("split-open-tab").href, "/papers/p1/pdf#page=2");
+  await flush(30);
 
-  // Click table row citation switches to location_url
+  const p1Page2Locate = requests.find((r) => r.url.startsWith("/papers/p1/pages/2/locate"));
+  assert.ok(p1Page2Locate);
+  const p1Page2Params = new URLSearchParams(p1Page2Locate.url.split("?")[1] || "");
+  assert.equal(p1Page2Params.get("quote"), "enrolled 28 participants");
+  assert.equal(p1Page2Params.get("fallback"), "The study enrolled 28 participants.");
+  assert.equal(doc.getElementById("source-page-indicator").textContent, "第 2 / 8 页");
+  assert.equal(doc.getElementById("source-locate-status-text").textContent, "已高亮原文引文");
+  const firstPageMarks = sourceHighlights.querySelectorAll(".source-highlight-mark");
+  assert.equal(firstPageMarks.length, 1);
+  assert.equal(firstPageMarks[0].classList.contains("is-table"), false);
+  assert.ok(sourceViewport.scrollTop > 0);
+  const scrollCallsAfterFirst = sourceViewport._scrollToCalls.length;
+  const scrollTopAfterFirst = sourceViewport.scrollTop;
+
+  // Same-page quote switch triggers re-locate & centering scroll without re-fetching image
+  const listPageLinks = lastMsg.querySelectorAll(".source-actions a");
+  const pdfPage2Link = listPageLinks.find((a) => a.textContent === "第 2 页");
+  assert.ok(pdfPage2Link);
+  pdfPage2Link.click();
+  await flush(30);
+  assert.equal(sourcePageImage.getAttribute("src"), "/papers/p1/pages/2/image?scale=2");
+  assert.ok(sourceViewport._scrollToCalls.length > scrollCallsAfterFirst);
+  assert.notEqual(sourceViewport.scrollTop, scrollTopAfterFirst);
+
+  // Click table row citation switches to page 5 box locate & .is-table highlight
   splitLinks[1].click();
-  assert.equal(sourceFrame.src, "/papers/p1/pdf-location?page=5&box=0.1,0.2,0.8,0.3");
+  await flush(30);
+  assert.equal(sourcePageImage.getAttribute("src"), "/papers/p1/pages/5/image?scale=2");
   assert.equal(doc.getElementById("source-pane-kind").textContent, "表格行定位");
+  const tableMarks = sourceHighlights.querySelectorAll(".source-highlight-mark.is-table");
+  assert.equal(tableMarks.length, 1);
+  const p1Page5BoxLocate = requests.find(
+    (r) => r.url.startsWith("/papers/p1/pages/5/locate") && r.url.includes("box="),
+  );
+  assert.ok(p1Page5BoxLocate);
+  const p1Page5BoxParams = new URLSearchParams(p1Page5BoxLocate.url.split("?")[1] || "");
+  assert.equal(p1Page5BoxParams.get("box"), "0.1,0.2,0.8,0.3");
+  assert.equal(p1Page5BoxParams.get("fallback"), "Fold: Dev | NOINFO: 112");
 
   // Click citation page link in source-list (PDF page 5)
-  const listPageLinks = lastMsg.querySelectorAll(".source-actions a");
   const pdfPage5Link = listPageLinks.find((a) => a.textContent === "第 5 页");
   assert.ok(pdfPage5Link);
   pdfPage5Link.click();
-  assert.equal(sourceFrame.src, "/papers/p1/pdf#page=5");
+  await flush(30);
+  assert.equal(sourcePageImage.getAttribute("src"), "/papers/p1/pages/5/image?scale=2");
+  assert.equal(doc.getElementById("split-open-tab").href, "/papers/p1/pdf#page=5");
+
+  // Source toolbar: prev/next page & zoom controls
+  doc.getElementById("source-prev-page").click();
+  await flush(30);
+  assert.equal(sourcePageImage.getAttribute("src"), "/papers/p1/pages/4/image?scale=2");
+  assert.equal(doc.getElementById("source-page-indicator").textContent, "第 4 / 8 页");
+
+  doc.getElementById("source-next-page").click();
+  await flush(30);
+  assert.equal(sourcePageImage.getAttribute("src"), "/papers/p1/pages/5/image?scale=2");
+  assert.equal(doc.getElementById("source-page-indicator").textContent, "第 5 / 8 页");
+
+  doc.getElementById("source-zoom-in").click();
+  assert.equal(doc.getElementById("source-zoom-label").textContent, "125%");
+  assert.equal(sourceCanvasStage.style.width, "125%");
 
   // One-click set current reading page syncs library & notebook
   doc.getElementById("split-set-reading-page").click();
@@ -1009,8 +1317,22 @@ try {
   assert.equal(sourcePane.hidden, true);
   assert.equal(layout.classList.contains("has-source-pane"), false);
 
-  // Re-open split pane via topbar toggle
+  // Library card link: modifier click does NOT open split pane; left-click opens at reading_page (5)
+  const p1LibLink = doc.getElementById("paper-source-p1");
+  const libModClick = new FakeEvent("click", { bubbles: true, cancelable: true, metaKey: true });
+  p1LibLink.dispatchEvent(libModClick);
+  assert.equal(sourcePane.hidden, true);
+  assert.equal(libModClick.defaultPrevented, false);
+
+  p1LibLink.click();
+  await flush(30);
+  assert.equal(sourcePane.hidden, false);
+  assert.equal(sourcePageImage.getAttribute("src"), "/papers/p1/pages/5/image?scale=2");
+
+  // Close & re-open split pane via topbar toggle
+  doc.getElementById("close-source-pane").click();
   doc.getElementById("toggle-source-pane").click();
+  await flush(30);
   assert.equal(sourcePane.hidden, false);
   assert.equal(layout.classList.contains("has-source-pane"), true);
 
@@ -1140,6 +1462,181 @@ try {
   assert.ok(reindexBtnAfter);
   assert.equal(reindexBtnAfter.classList.contains("paper-reindex-needed"), false);
   assert.equal(reindexBtnAfter.classList.contains("paper-secondary-action"), true);
+
+  // 9. Library sorting (#paper-sort), metadata pills, abstract toggle, default reading page 1, and refresh-metadata
+  papersDb = [
+    {
+      paper_id: "p_old",
+      title: "Zeta Paper",
+      status: "ready",
+      created_at: "2026-01-01T00:00:00Z",
+      reading_page: null,
+      authors: "Bob Lee",
+      year: 2021,
+      page_count: 12,
+      abstract: "Old abstract text.",
+    },
+    {
+      paper_id: "p_new",
+      title: "Alpha Paper",
+      status: "ready",
+      created_at: "2026-01-03T00:00:00Z",
+      reading_page: 4,
+      authors: "Alice Smith",
+      year: 2024,
+      page_count: 8,
+      abstract: "New abstract text.",
+    },
+    {
+      paper_id: "p_noyear",
+      title: "Beta Paper",
+      status: "ready",
+      created_at: "2026-01-02T00:00:00Z",
+      reading_page: null,
+      authors: "Carol Wu",
+      year: null,
+      page_count: 6,
+      abstract: "",
+    },
+  ];
+  await refreshPapers();
+
+  const sortSelect = doc.getElementById("paper-sort");
+  assert.equal(sortSelect.value, "default");
+  const getCardIds = () =>
+    doc.getElementById("papers").querySelectorAll(".paper-card").map((c) => c.dataset.paperId);
+  assert.deepEqual(getCardIds(), ["p_old", "p_new", "p_noyear"]);
+
+  sortSelect.value = "year_desc";
+  sortSelect.dispatchEvent(new FakeEvent("change"));
+  assert.deepEqual(getCardIds(), ["p_new", "p_old", "p_noyear"]);
+
+  sortSelect.value = "title_asc";
+  sortSelect.dispatchEvent(new FakeEvent("change"));
+  assert.deepEqual(getCardIds(), ["p_new", "p_noyear", "p_old"]);
+
+  sortSelect.value = "recent";
+  sortSelect.dispatchEvent(new FakeEvent("change"));
+  assert.deepEqual(getCardIds(), ["p_new", "p_noyear", "p_old"]);
+
+  // Metadata pills & abstract toggle
+  const newCard = doc.getElementById("papers").querySelector('[data-paper-id="p_new"]');
+  assert.ok(newCard);
+  const metaPills = newCard.querySelectorAll(".paper-meta-row .paper-meta-pill").map((p) => p.textContent);
+  assert.deepEqual(metaPills, ["2024", "8 页", "Alice Smith"]);
+  const abstractToggle = newCard.querySelector(".paper-abstract-toggle");
+  const abstractPreview = newCard.querySelector(".paper-abstract-preview");
+  assert.ok(abstractToggle);
+  assert.ok(abstractPreview);
+  assert.equal(abstractPreview.hidden, true);
+  abstractToggle.click();
+  assert.equal(abstractPreview.hidden, false);
+  assert.equal(abstractToggle.getAttribute("aria-expanded"), "true");
+  abstractToggle.click();
+  assert.equal(abstractPreview.hidden, true);
+  assert.equal(abstractToggle.getAttribute("aria-expanded"), "false");
+
+  // Library card left-click opens split pane at reading_page || 1 (p_old has reading_page: null -> page 1)
+  doc.getElementById("close-source-pane").click();
+  assert.equal(sourcePane.hidden, true);
+  doc.getElementById("paper-source-p_old").click();
+  await flush(30);
+  assert.equal(sourcePane.hidden, false);
+  assert.equal(sourcePageImage.getAttribute("src"), "/papers/p_old/pages/1/image?scale=2");
+  assert.equal(doc.getElementById("source-pane-page").textContent, "第 1 页");
+
+  // Refresh metadata updates card & open split-pane title
+  const oldCard = doc.getElementById("papers").querySelector('[data-paper-id="p_old"]');
+  const refreshMetaBtn = oldCard.querySelector(".paper-refresh-meta-trigger");
+  assert.ok(refreshMetaBtn);
+  refreshMetaBtn.click();
+  await flush(30);
+  assert.equal(
+    requests.some((r) => r.url === "/papers/p_old/refresh-metadata" && r.method === "POST"),
+    true,
+  );
+  assert.equal(doc.getElementById("source-pane-title").textContent, "Refreshed Paper Title");
+  const refreshedCard = doc.getElementById("papers").querySelector('[data-paper-id="p_old"]');
+  assert.match(refreshedCard.textContent, /Refreshed Paper Title/);
+  assert.deepEqual(
+    refreshedCard.querySelectorAll(".paper-meta-row .paper-meta-pill").map((p) => p.textContent),
+    ["2025", "10 页", "Alice Smith, Bob Lee"],
+  );
+  assert.equal(
+    refreshedCard.querySelector(".paper-abstract-preview").textContent,
+    "Refreshed abstract summarizing the paper.",
+  );
+
+  // 10. Topbar #model-status lazy-loads /model/runtime, switches reranker & profile, closes on Escape / outside click
+  assert.equal(
+    requests.some((r) => r.url.startsWith("/model/runtime")),
+    false,
+    "refreshModel() on boot must not call /model/runtime before user click",
+  );
+  const modelStatusBtn = doc.getElementById("model-status");
+  const runtimePopover = doc.getElementById("runtime-popover");
+  assert.equal(runtimePopover.hidden, true);
+
+  modelStatusBtn.click();
+  await flush(30);
+  assert.equal(
+    requests.some((r) => r.url === "/model/runtime" && r.method === "GET"),
+    true,
+  );
+  assert.equal(runtimePopover.hidden, false);
+  assert.equal(modelStatusBtn.getAttribute("aria-expanded"), "true");
+  assert.equal(doc.getElementById("runtime-embedding-model").textContent, "bge-base-en-v1.5");
+  assert.equal(doc.getElementById("runtime-reranker-toggle").checked, false);
+
+  // Toggle reranker via PUT /model/runtime
+  doc.getElementById("runtime-reranker-toggle").click();
+  await flush(30);
+  assert.equal(
+    requests.some(
+      (r) =>
+        r.url === "/model/runtime" &&
+        r.method === "PUT" &&
+        JSON.parse(r.body).reranker_enabled === true,
+    ),
+    true,
+  );
+  assert.equal(doc.getElementById("runtime-reranker-toggle").checked, true);
+
+  // Switch profile to groq via PUT /model/runtime
+  const groqProfileBtn = doc
+    .getElementById("runtime-profiles")
+    .querySelector('[data-profile-id="groq"]');
+  assert.ok(groqProfileBtn);
+  groqProfileBtn.click();
+  await flush(30);
+  assert.equal(
+    requests.some(
+      (r) =>
+        r.url === "/model/runtime" &&
+        r.method === "PUT" &&
+        JSON.parse(r.body).profile_id === "groq",
+    ),
+    true,
+  );
+  assert.match(modelStatusBtn.textContent, /已就绪 · llama-3\.3-70b-versatile/);
+  assert.equal(modelStatusBtn.classList.contains("is-remote"), true);
+
+  // Verify zero API keys or secrets anywhere in DOM
+  const allDomText = doc.documentElement.textContent;
+  assert.equal(/LLM_API_KEY|gsk_|sk-[a-zA-Z0-9]{8,}/.test(allDomText), false);
+
+  // Close via Escape
+  runtimePopover.dispatchEvent(new FakeEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  assert.equal(runtimePopover.hidden, true);
+  assert.equal(modelStatusBtn.getAttribute("aria-expanded"), "false");
+
+  // Re-open & close via outside click
+  modelStatusBtn.click();
+  await flush(30);
+  assert.equal(runtimePopover.hidden, false);
+  doc.getElementById("room").click();
+  assert.equal(runtimePopover.hidden, true);
+  assert.equal(modelStatusBtn.getAttribute("aria-expanded"), "false");
 } catch (err) {
   uncaughtErrors.push(err?.stack || String(err));
 } finally {

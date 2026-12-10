@@ -26,15 +26,54 @@
       <span class="brand-name">PaperPilot</span>
     </div>
     <div id="model-health" class="model-health" role="status" aria-live="polite">
-      <span id="model-status" class="model-status" hidden></span>
+      <button id="model-status" class="model-status" type="button"
+        aria-haspopup="dialog" aria-expanded="false" aria-controls="runtime-popover" hidden></button>
       <span id="model-health-hint" class="model-health-hint" hidden></span>
       <button id="retry-model-health" class="shell-button shell-pill-mini" type="button" hidden>重试</button>
     </div>
+    <section id="runtime-popover" class="runtime-popover" role="dialog" aria-label="模型与检索配置" hidden>
+      <div class="runtime-popover-head">
+        <h2 class="runtime-popover-title">模型与检索配置</h2>
+        <button id="runtime-popover-close" class="link-button link-button-subtle" type="button" aria-label="关闭配置面板">关闭</button>
+      </div>
+      <div class="runtime-section">
+        <h3 class="runtime-section-title">问答模型配置</h3>
+        <div id="runtime-profiles" class="runtime-profiles" role="group" aria-label="模型配置文件"></div>
+      </div>
+      <div class="runtime-section">
+        <h3 class="runtime-section-title">检索与精排设置</h3>
+        <div class="runtime-field">
+          <span class="runtime-field-label">向量模型</span>
+          <span id="runtime-embedding-model" class="pill-badge runtime-readonly-pill">—</span>
+        </div>
+        <div class="runtime-field">
+          <label class="runtime-toggle" for="runtime-reranker-toggle">
+            <input id="runtime-reranker-toggle" type="checkbox">
+            <span>启用 Cross-Encoder 精排</span>
+          </label>
+        </div>
+        <div class="runtime-field runtime-field-stack">
+          <span class="runtime-field-label">精排模型预设</span>
+          <div id="runtime-reranker-presets" class="runtime-presets" role="group" aria-label="精排模型预设"></div>
+        </div>
+        <div class="runtime-field">
+          <label class="runtime-field-label" for="runtime-reranker-top-n">精排 Top-N</label>
+          <div class="runtime-top-n-group">
+            <input id="runtime-reranker-top-n" class="search runtime-top-n-input" type="number" min="1" max="200" step="1" inputmode="numeric">
+            <button id="runtime-apply-top-n" class="link-button" type="button">应用</button>
+          </div>
+        </div>
+      </div>
+      <div class="runtime-popover-foot">
+        <button id="runtime-probe-btn" class="link-button" type="button">重新检测连接</button>
+        <p id="runtime-popover-status" class="feedback" role="status"></p>
+      </div>
+    </section>
   </div>
   <div class="top-actions">
     <button id="toggle-source-pane" class="shell-button" type="button"
       aria-controls="source-pane" aria-expanded="false" hidden>对照分屏</button>
-    <button id="toggle-topics" class="shell-button" type="button" aria-controls="topics">
+    <button id="toggle-topics" class="shell-button" type="button" aria-controls="topics" aria-label="研究专题" title="研究专题">
       <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
         <path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
       </svg>
@@ -82,12 +121,20 @@
           <circle cx="11" cy="11" r="7"/>
           <path d="m20 20-3.5-3.5"/>
         </svg>
-        <input class="search" id="filter" type="search" placeholder="按标题或缩写查找论文" aria-label="按标题或缩写查找论文">
+        <input class="search" id="filter" type="search" placeholder="按标题、缩写、作者或年份查找论文" aria-label="按标题、缩写、作者或年份查找论文">
       </div>
-      <label class="archive-toggle">
-        <input id="show-archived" type="checkbox">
-        <span>显示已归档论文</span>
-      </label>
+      <div class="library-controls-row">
+        <label class="archive-toggle">
+          <input id="show-archived" type="checkbox">
+          <span>显示已归档论文</span>
+        </label>
+        <select id="paper-sort" class="paper-sort" aria-label="排序方式">
+          <option value="default">默认顺序</option>
+          <option value="recent">最近导入</option>
+          <option value="year_desc">年份从新到旧</option>
+          <option value="title_asc">标题 A-Z</option>
+        </select>
+      </div>
     </div>
 
     <div class="toolbar">
@@ -379,8 +426,29 @@
         <button id="close-source-pane" class="link-button link-button-subtle" type="button" aria-label="关闭原文对照分屏">关闭</button>
       </div>
     </header>
+    <div class="source-pane-toolbar" id="source-pane-toolbar">
+      <div class="source-pager" role="group" aria-label="页码切换">
+        <button id="source-prev-page" class="link-button" type="button" aria-label="上一页" disabled>上一页</button>
+        <span id="source-page-indicator" class="pill-badge">第 — 页</span>
+        <button id="source-next-page" class="link-button" type="button" aria-label="下一页" disabled>下一页</button>
+      </div>
+      <div class="source-zoom" role="group" aria-label="缩放倍率">
+        <button id="source-zoom-out" class="link-button" type="button" aria-label="缩小页面">−</button>
+        <span id="source-zoom-label" class="pill-badge">100%</span>
+        <button id="source-zoom-in" class="link-button" type="button" aria-label="放大页面">+</button>
+      </div>
+    </div>
     <div class="source-pane-body">
-      <iframe id="source-frame" title="PDF 原文对照分屏"></iframe>
+      <div id="source-locate-status" class="source-locate-status pill-badge" role="status" hidden>
+        <span id="source-locate-status-text"></span>
+        <button id="source-retry-load" class="link-button" type="button" hidden>重试</button>
+      </div>
+      <div id="source-viewport" class="source-viewport" tabindex="0" role="region" aria-label="PDF 原文页图预览">
+        <div id="source-canvas-stage" class="source-canvas-stage">
+          <img id="source-page-image" class="source-page-image" alt="">
+          <div id="source-highlights" class="source-highlights" aria-hidden="true"></div>
+        </div>
+      </div>
     </div>
   </aside>
 </div>

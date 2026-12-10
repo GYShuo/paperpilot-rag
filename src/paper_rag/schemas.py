@@ -68,6 +68,9 @@ class PaperDocument(BaseModel):
     split: str
     sections: list[PaperSection] = Field(default_factory=list)
     figures_and_tables: list[FigureTable] = Field(default_factory=list)
+    authors: str = ""
+    year: int | None = None
+    page_count: int | None = None
 
 
 class AnswerAnnotation(BaseModel):

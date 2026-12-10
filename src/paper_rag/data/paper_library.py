@@ -26,6 +26,11 @@ class PaperRecord:
     status: str
     created_at: str
     reading_page: int | None = None
+    authors: str = ""
+    year: int | None = None
+    page_count: int | None = None
+    abstract: str = ""
+    title_customized: bool = False
 
 
 @dataclass(frozen=True)
@@ -56,10 +61,37 @@ class PaperLibrary:
                         pdf_path TEXT NOT NULL,
                         index_dir TEXT NOT NULL,
                         status TEXT NOT NULL,
-                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        authors TEXT NOT NULL DEFAULT '',
+                        year INTEGER,
+                        page_count INTEGER,
+                        abstract TEXT NOT NULL DEFAULT '',
+                        title_customized INTEGER NOT NULL DEFAULT 0
                     )
                     """
                 )
+                existing_columns = {
+                    row["name"]
+                    for row in connection.execute("PRAGMA table_info(papers)").fetchall()
+                }
+                for column_name, statement in (
+                    (
+                        "authors",
+                        "ALTER TABLE papers ADD COLUMN authors TEXT NOT NULL DEFAULT ''",
+                    ),
+                    ("year", "ALTER TABLE papers ADD COLUMN year INTEGER"),
+                    ("page_count", "ALTER TABLE papers ADD COLUMN page_count INTEGER"),
+                    (
+                        "abstract",
+                        "ALTER TABLE papers ADD COLUMN abstract TEXT NOT NULL DEFAULT ''",
+                    ),
+                    (
+                        "title_customized",
+                        "ALTER TABLE papers ADD COLUMN title_customized INTEGER NOT NULL DEFAULT 0",
+                    ),
+                ):
+                    if column_name not in existing_columns:
+                        connection.execute(statement)
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS paper_reading_positions (
@@ -71,17 +103,29 @@ class PaperLibrary:
                 yield connection
 
     @staticmethod
-    def _get_paper(connection: sqlite3.Connection, paper_id: str) -> PaperRecord | None:
+    def _row_to_record(row: sqlite3.Row) -> PaperRecord:
+        data = dict(row)
+        data["authors"] = data.get("authors") or ""
+        data["abstract"] = data.get("abstract") or ""
+        data["title_customized"] = bool(data.get("title_customized", 0))
+        return PaperRecord(**data)
+
+    @classmethod
+    def _get_paper(
+        cls, connection: sqlite3.Connection, paper_id: str
+    ) -> PaperRecord | None:
         row = connection.execute(
             _PAPER_QUERY + " WHERE papers.paper_id = ?", (paper_id,)
         ).fetchone()
-        return PaperRecord(**dict(row)) if row else None
+        return cls._row_to_record(row) if row else None
 
     def register_indexed_paper(
         self,
         paper: PaperDocument,
         pdf_path: Path,
         index_dir: Path,
+        *,
+        preserve_title: bool = False,
     ) -> PaperRecord:
         """Register a matching source PDF and its completed V2 index."""
         pdf_path = pdf_path.resolve()
@@ -101,12 +145,22 @@ class PaperLibrary:
         with self._connect() as connection:
             connection.execute(
                 """
-                INSERT INTO papers (paper_id, title, sha256, pdf_path, index_dir, status)
-                VALUES (?, ?, ?, ?, ?, 'ready')
+                INSERT INTO papers (
+                    paper_id, title, sha256, pdf_path, index_dir, status,
+                    authors, year, page_count, abstract
+                )
+                VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?)
                 ON CONFLICT(paper_id) DO UPDATE SET
-                    title = excluded.title,
+                    title = CASE
+                        WHEN ? OR papers.title_customized = 1 THEN papers.title
+                        ELSE excluded.title
+                    END,
                     pdf_path = excluded.pdf_path,
                     index_dir = excluded.index_dir,
+                    authors = excluded.authors,
+                    year = excluded.year,
+                    page_count = excluded.page_count,
+                    abstract = excluded.abstract,
                     status = CASE WHEN papers.status = 'archived' THEN 'archived' ELSE excluded.status END
                 """,
                 (
@@ -115,6 +169,11 @@ class PaperLibrary:
                     fingerprint,
                     str(pdf_path),
                     str(index_dir),
+                    paper.authors,
+                    paper.year,
+                    paper.page_count,
+                    paper.abstract,
+                    1 if preserve_title else 0,
                 ),
             )
             record = self._get_paper(connection, paper.paper_id)
@@ -128,7 +187,7 @@ class PaperLibrary:
             rows = connection.execute(
                 _PAPER_QUERY + " ORDER BY papers.created_at, papers.paper_id"
             ).fetchall()
-            return [PaperRecord(**dict(row)) for row in rows]
+            return [self._row_to_record(row) for row in rows]
 
     def set_archived(self, paper_id: str, archived: bool) -> PaperRecord | None:
         """Hide a paper from question answering while preserving existing sources."""
@@ -146,8 +205,56 @@ class PaperLibrary:
             raise ValueError("Title cannot be empty.")
         with self._connect() as connection:
             connection.execute(
-                "UPDATE papers SET title = ? WHERE paper_id = ?",
+                "UPDATE papers SET title = ?, title_customized = 1 WHERE paper_id = ?",
                 (normalized, paper_id),
+            )
+            return self._get_paper(connection, paper_id)
+
+    def update_metadata(
+        self,
+        paper_id: str,
+        *,
+        title: str,
+        authors: str,
+        year: int | None,
+        page_count: int | None,
+        abstract: str,
+        update_title: bool = True,
+        force_title: bool = False,
+    ) -> PaperRecord | None:
+        """Update extracted paper metadata while respecting customized titles unless forced."""
+        normalized_title = unescape(title).strip()
+        should_apply_title = bool(update_title and normalized_title)
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE papers
+                SET authors = ?,
+                    year = ?,
+                    page_count = ?,
+                    abstract = ?,
+                    title = CASE
+                        WHEN ? AND (? OR title_customized = 0) THEN ?
+                        ELSE title
+                    END,
+                    title_customized = CASE
+                        WHEN ? AND ? THEN 0
+                        ELSE title_customized
+                    END
+                WHERE paper_id = ?
+                """,
+                (
+                    authors,
+                    year,
+                    page_count,
+                    abstract,
+                    1 if should_apply_title else 0,
+                    1 if force_title else 0,
+                    normalized_title,
+                    1 if should_apply_title else 0,
+                    1 if force_title else 0,
+                    paper_id,
+                ),
             )
             return self._get_paper(connection, paper_id)
 

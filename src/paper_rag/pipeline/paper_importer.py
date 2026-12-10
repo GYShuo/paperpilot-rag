@@ -85,6 +85,10 @@ def import_paper_pdf(
             # A concurrent import may have published this index first.
             if not index_dir.is_dir():
                 raise
-            return library.register_indexed_paper(paper, pdf_path, index_dir), True
+            return library.register_indexed_paper(
+                paper, pdf_path, index_dir, preserve_title=rebuild
+            ), True
 
-    return library.register_indexed_paper(paper, pdf_path, index_dir), False
+    return library.register_indexed_paper(
+        paper, pdf_path, index_dir, preserve_title=rebuild
+    ), False

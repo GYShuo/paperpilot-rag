@@ -595,21 +595,213 @@
   color: var(--ink);
 }
 
-.source-pane-body {
-  min-height: 0;
-  flex: 1;
-  padding: 10px;
-  background: var(--surface-subtle);
+.source-pane-toolbar {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
 }
 
-#source-frame {
-  display: block;
-  width: 100%;
-  height: 100%;
+.source-pager,
+.source-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.source-pager .link-button,
+.source-zoom .link-button {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.source-pager .link-button:disabled,
+.source-zoom .link-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+#source-page-indicator,
+#source-zoom-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 58px;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.source-pane-body {
+  position: relative;
   min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.source-locate-status {
+  align-self: flex-start;
+  max-width: 100%;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 540;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transition: background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    color 160ms var(--ease-out);
+}
+
+.source-locate-status.is-loading {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--ink-secondary);
+}
+
+.source-locate-status.is-exact,
+.source-locate-status.is-matched {
+  background: var(--emerald-bg);
+  border-color: var(--emerald-border);
+  color: var(--emerald-ink);
+}
+
+.source-locate-status.is-table {
+  background: var(--accent-soft);
+  border-color: var(--border-accent);
+  color: var(--accent-link);
+}
+
+.source-locate-status.is-warning,
+.source-locate-status.is-none {
+  background: var(--ochre-bg);
+  border-color: var(--ochre-border);
+  color: var(--ochre-ink);
+}
+
+.source-locate-status.is-error {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-ink);
+}
+
+#source-retry-load {
+  height: 22px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  line-height: 1;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+}
+
+.source-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
+  background: #e8edf5;
+  padding: 14px;
+  text-align: center;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: auto;
+}
+
+@supports not (scrollbar-color: auto) {
+  .source-viewport::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  .source-viewport::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: var(--radius-pill);
+    border: 2px solid var(--scrollbar-track);
+  }
+
+  .source-viewport::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+.source-viewport:focus-visible {
+  outline: 2.5px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.source-canvas-stage {
+  position: relative;
+  display: inline-block;
+  vertical-align: top;
+  width: 100%;
+  max-width: none;
+  margin: 0 auto;
   background: var(--surface);
+  border-radius: 6px;
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.source-page-image {
+  display: block;
+  width: 100%;
+  height: auto;
+  user-select: none;
+}
+
+.source-highlights {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.source-highlight-mark {
+  position: absolute;
+  border-radius: 4px;
+  background: rgb(250 204 21 / 0.32);
+  outline: 1.5px solid #d97706;
+  box-shadow: 0 0 0 1px rgb(217 119 6 / 0.16);
+  transition: opacity 180ms var(--ease-out);
+}
+
+.source-highlight-mark.is-table {
+  background: rgb(37 84 199 / 0.16);
+  outline: 1.5px solid #2554c7;
+  box-shadow: 0 0 0 1px rgb(37 84 199 / 0.16);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .source-pane,
+  .source-locate-status,
+  .source-highlight-mark {
+    transition: none;
+  }
+
+  @starting-style {
+    .source-pane {
+      opacity: 1;
+      transform: none;
+    }
+  }
 }
 

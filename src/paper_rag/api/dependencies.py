@@ -15,12 +15,17 @@ from urllib.parse import urljoin
 from fastapi import Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
+from paper_rag.api.runtime_profiles import (
+    ProfileNotFoundError,
+    load_profile_llm_config,
+)
 from paper_rag.api.schemas import (
     MAX_PDF_PAGES,
     MODEL_ERRORS,
     QA_ERROR_HEADER,
     BookmarkResponse,
     CitationResponse,
+    ModelHealthResponse,
     ModelInfo,
     PaperResponse,
     TopicEvidenceResponse,
@@ -195,6 +200,10 @@ def paper_response(
         needs_reindex=needs_reindex,
         embedding_model=embedding_model,
         active_embedding_model=active_model_for_response,
+        authors=record.authors,
+        year=record.year,
+        page_count=record.page_count,
+        abstract=record.abstract,
     )
 
 
@@ -269,17 +278,27 @@ class AppRuntime:
         db_path: Path | None = None,
         index_root: Path | None = None,
         upload_root: Path | None = None,
+        *,
+        env_dir: Path | None = None,
     ) -> None:
         paths = storage_paths()
         self.db_path = paths.database if db_path is None else db_path
         self.index_root = paths.indexes if index_root is None else index_root
         self.upload_root = paths.uploads if upload_root is None else upload_root
+        self._custom_env_dir: Path | None = env_dir
+        self.env_dir: Path = Path.cwd() if env_dir is None else env_dir
 
         self.library = PaperLibrary(self.db_path)
         self.jobs = ImportJobs(self.db_path)
         self.history = ReadingHistory(self.db_path)
         self.notes = PaperNotes(self.db_path)
         self.topics = ResearchTopics(self.db_path)
+
+        self.config_lock = RLock()
+        self._active_profile_id: str | None = None
+        self._llm_override: LLMConfig | None = None
+        self._reranker_override: dict[str, Any] = {}
+        self._last_health: tuple[LLMConfig, ModelHealthResponse] | None = None
 
         self.staging_lock = Lock()
         self.import_lock = Lock()
@@ -302,12 +321,130 @@ class AppRuntime:
     def _resolve(self, name: str, default: Any) -> Any:
         return _resolve_main(name, default)
 
+    @property
+    def active_profile_id(self) -> str:
+        with self.config_lock:
+            return self._active_profile_id or "default"
+
     def get_llm_config(self) -> LLMConfig:
-        config_cls = self._resolve("LLMConfig", LLMConfig)
-        return config_cls()
+        with self.config_lock:
+            if self._llm_override is not None:
+                return self._llm_override
+            config_cls = self._resolve("LLMConfig", LLMConfig)
+            if config_cls is not LLMConfig:
+                return config_cls()
+            if self._custom_env_dir is not None:
+                try:
+                    return load_profile_llm_config(self._custom_env_dir, "default")
+                except (ProfileNotFoundError, FileNotFoundError) as exc:
+                    raise ValueError("LLM configuration missing.") from exc
+            return config_cls()
 
     def get_retrieval_config(self) -> RetrievalConfig:
-        return create_retrieval_config()
+        with self.config_lock:
+            config = create_retrieval_config()
+            if self._reranker_override:
+                return config.model_copy(update=dict(self._reranker_override))
+            return config
+
+    def get_cached_health(self, config: LLMConfig) -> ModelHealthResponse | None:
+        with self.config_lock:
+            if self._last_health is not None and self._last_health[0] == config:
+                return self._last_health[1]
+            return None
+
+    def set_cached_health(
+        self, config: LLMConfig, health: ModelHealthResponse
+    ) -> None:
+        with self.config_lock:
+            self._last_health = (config, health)
+
+    def clear_cached_health(self) -> None:
+        with self.config_lock:
+            self._last_health = None
+
+    def apply_runtime_update(
+        self,
+        *,
+        profile_id: str | None = None,
+        reranker_enabled: bool | None = None,
+        reranker_model: str | None = None,
+        reranker_top_n: int | None = None,
+        reranker_allow_fallback: bool | None = None,
+    ) -> None:
+        # Phase 1: Validate and resolve inputs without mutating state or holding locks.
+        next_profile_id: str | None = None
+        next_llm_override: LLMConfig | None = None
+        if profile_id is not None:
+            normalized_profile = profile_id.strip()
+            if not normalized_profile:
+                raise ProfileNotFoundError("未找到指定的模型配置文件。")
+            if normalized_profile == "default":
+                next_profile_id = None
+                next_llm_override = None
+            else:
+                next_llm_override = load_profile_llm_config(
+                    self.env_dir, normalized_profile
+                )
+                next_profile_id = normalized_profile
+
+        reranker_updates: dict[str, Any] = {}
+        if reranker_enabled is not None:
+            reranker_updates["reranker_enabled"] = reranker_enabled
+        if reranker_model is not None:
+            normalized_model = reranker_model.strip()
+            if not normalized_model or len(normalized_model) > 200:
+                raise ValueError("Reranker 模型名称不能为空且不能超过 200 个字符。")
+            reranker_updates["reranker_model"] = normalized_model
+        if reranker_top_n is not None:
+            if (
+                isinstance(reranker_top_n, bool)
+                or not isinstance(reranker_top_n, int)
+                or not 1 <= reranker_top_n <= 200
+            ):
+                raise ValueError("reranker_top_n 必须在 1 到 200 之间。")
+            reranker_updates["reranker_top_n"] = reranker_top_n
+        if reranker_allow_fallback is not None:
+            reranker_updates["reranker_allow_fallback"] = reranker_allow_fallback
+
+        # Phase 2: Atomically commit validated state and invalidate stale caches.
+        old_client: LLMClient | None = None
+        with self.config_lock:
+            if profile_id is not None:
+                profile_changed = (
+                    next_profile_id != self._active_profile_id
+                    or next_llm_override != self._llm_override
+                )
+                self._active_profile_id = next_profile_id
+                self._llm_override = next_llm_override
+                if profile_changed:
+                    self._last_health = None
+                    with self.llm_client_lock:
+                        if self.cached_llm_client is not None:
+                            old_client = self.cached_llm_client[1]
+                            self.cached_llm_client = None
+
+            if reranker_updates:
+                prev_reranker_sig = (
+                    self._reranker_override.get("reranker_enabled"),
+                    self._reranker_override.get("reranker_model"),
+                    self._reranker_override.get("reranker_allow_fallback"),
+                )
+                self._reranker_override.update(reranker_updates)
+                next_reranker_sig = (
+                    self._reranker_override.get("reranker_enabled"),
+                    self._reranker_override.get("reranker_model"),
+                    self._reranker_override.get("reranker_allow_fallback"),
+                )
+                if next_reranker_sig != prev_reranker_sig:
+                    with self.reranker_init_lock:
+                        self._cached_reranker = None
+
+        if old_client is not None:
+            try:
+                old_client.close()
+            except Exception:
+                logger.exception("Unable to close previous LLM client")
 
     def _embed_config_signature(self) -> tuple[str, str | None, int | None]:
         config = self.get_retrieval_config()
@@ -430,6 +567,8 @@ class AppRuntime:
         self.retriever_cache.invalidate(job.paper_id)
 
     def close_runtime_resources(self) -> None:
+        with self.config_lock:
+            self._last_health = None
         with self.llm_client_lock:
             old_client = (
                 self.cached_llm_client[1]

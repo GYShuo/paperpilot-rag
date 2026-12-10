@@ -70,7 +70,7 @@ export function bookmarkItem(bookmark, session = null) {
     citation.location_url ? `定位表格行 · ${label}` : `对照原文 · ${label}`,
     citation.page_number,
     citation.location_url,
-    { split: true, paperTitle: citation.paper_title },
+    { split: true, paperTitle: citation.paper_title, quote: citation.text || "" },
   ));
   const question = element("details", "", "feedback");
   question.append(element("summary", "来源问题"), element("p", bookmark.question));

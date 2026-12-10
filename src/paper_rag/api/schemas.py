@@ -8,6 +8,7 @@ from paper_rag.data.import_jobs import ImportKind, ImportStatus
 from paper_rag.data.paper_notes import PaperNote
 from paper_rag.generation.answer_parser import CalculationStep
 from paper_rag.generation.llm_client import ModelErrorCode
+from paper_rag.schemas import PageRegion
 
 QA_ERROR_HEADER = "X-PaperPilot-Error"
 MAX_PDF_PAGES = 250
@@ -33,6 +34,25 @@ class PaperResponse(BaseModel):
     active_embedding_model: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    authors: str = ""
+    year: int | None = None
+    page_count: int | None = None
+    abstract: str = ""
+
+
+class RefreshMetadataRequest(BaseModel):
+    update_title: bool = True
+    force_title: bool = False
+
+
+class PageLocateResponse(BaseModel):
+    paper_id: str
+    page: int
+    page_count: int
+    width: float
+    height: float
+    strategy: Literal["box", "exact", "words", "clause", "none"]
+    matches: list[PageRegion] = Field(default_factory=list)
 
 
 class UploadResponse(BaseModel):
@@ -99,6 +119,49 @@ class ModelHealthResponse(BaseModel):
     model: ModelInfo | None = None
     detail: str
     hint: str | None = None
+
+
+class ProfileSummary(BaseModel):
+    id: str
+    label: str
+    filename: str
+    model: str | None = None
+    connection: Literal["loopback", "remote"] | None = None
+    api_mode: Literal["openai", "mlx"] | None = None
+    configured: bool
+    active: bool = False
+    detail: str | None = None
+
+
+class RerankerPreset(BaseModel):
+    id: str
+    label: str
+
+
+class RetrievalRuntimeInfo(BaseModel):
+    embedding_model: str
+    reranker_enabled: bool
+    reranker_model: str
+    reranker_top_n: int
+    reranker_allow_fallback: bool
+    reranker_presets: list[RerankerPreset]
+
+
+class RuntimeConfigResponse(BaseModel):
+    active_profile_id: str
+    profiles: list[ProfileSummary]
+    health: ModelHealthResponse
+    retrieval: RetrievalRuntimeInfo
+
+
+class RuntimeConfigUpdate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    profile_id: str | None = None
+    reranker_enabled: bool | None = None
+    reranker_model: str | None = Field(default=None, min_length=1, max_length=200)
+    reranker_top_n: int | None = Field(default=None, ge=1, le=200)
+    reranker_allow_fallback: bool | None = None
 
 
 class PaperUpdate(BaseModel):

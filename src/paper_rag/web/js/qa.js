@@ -188,7 +188,7 @@ export function showCitations(item, citations, historyId) {
           "定位表格行",
           page,
           locationUrl,
-          { split: true, paperTitle: title },
+          { split: true, paperTitle: title, fallbackText: citation.text || "" },
         ));
       }
       actions.append(paperPdfLink(
@@ -196,7 +196,7 @@ export function showCitations(item, citations, historyId) {
         pdfLabel,
         page,
         null,
-        { split: true, paperTitle: title },
+        { split: true, paperTitle: title, quote: citation.text || "" },
       ));
       if (historyId) actions.append(bookmarkControl(historyId, id));
       details.append(actions);
@@ -209,6 +209,7 @@ export function showCitations(item, citations, historyId) {
       paperTitle: title,
       isTable,
       locationUrl,
+      text: citation.text || "",
     });
     list.append(details);
   }
@@ -235,7 +236,12 @@ export function showAnswer(item, body, result, historyId) {
             source.locationUrl ? `${source.label} · 定位表格行` : source.label,
             source.page,
             source.locationUrl,
-            { split: true, paperTitle: source.paperTitle },
+            {
+              split: true,
+              paperTitle: source.paperTitle,
+              quote: quote || "",
+              fallbackText: source.text || "",
+            },
           );
           if (source.locationUrl) sourceLink.setAttribute("aria-label", `${source.label}，定位原文行`);
           caption.append(sourceLink);

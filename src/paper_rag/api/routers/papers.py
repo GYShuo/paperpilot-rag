@@ -2,7 +2,16 @@ from hashlib import file_digest
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    Body,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
+from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, HTMLResponse
 
 from paper_rag.api.dependencies import (
@@ -12,19 +21,43 @@ from paper_rag.api.dependencies import (
     paper_response,
     verified_pdf_data,
 )
-from paper_rag.api.pdf_location import parse_page_region, render_pdf_location
+from paper_rag.api.pdf_location import (
+    locate_pdf_quote,
+    normalize_page_scale,
+    parse_page_region,
+    render_pdf_location,
+    render_pdf_page_png,
+)
 from paper_rag.api.schemas import (
     MAX_PDF_PAGES,
     ImportResponse,
+    PageLocateResponse,
     PaperResponse,
     PaperUpdate,
+    RefreshMetadataRequest,
     UploadResponse,
 )
 from paper_rag.api.uploads import store_pdf
 from paper_rag.data.import_jobs import ImportJob
-from paper_rag.data.pdf_parser import PaperPDFError
+from paper_rag.data.pdf_parser import PaperPDFError, extract_pdf_metadata
 
 router = APIRouter()
+
+
+def _etag_matches(header_value: str | None, etag: str) -> bool:
+    if not header_value:
+        return False
+    for part in header_value.split(","):
+        candidate = part.strip()
+        if not candidate:
+            continue
+        if candidate == "*":
+            return True
+        if candidate.startswith(("W/", "w/")):
+            candidate = candidate[2:].strip()
+        if candidate == etag:
+            return True
+    return False
 
 
 @router.get("/papers")
@@ -179,6 +212,107 @@ def show_pdf_location(
             "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'",
         },
     )
+
+
+@router.get(
+    "/papers/{paper_id}/pages/{page_number}/image",
+    responses={200: {"content": {"image/png": {}}}, 304: {}},
+)
+def get_paper_page_image(
+    paper_id: str,
+    page_number: Annotated[int, PathParam(ge=1, le=MAX_PDF_PAGES)],
+    request: Request,
+    runtime: RuntimeDep,
+    scale: Annotated[float, Query(ge=1.0, le=3.0)] = 2.0,
+) -> Response:
+    record = runtime.get_papers([paper_id])[0]
+    data = verified_pdf_data(record)
+    scale_key = normalize_page_scale(scale)
+    etag = f'"{record.sha256[:16]}-p{page_number}-s{scale_key}"'
+    cache_headers = {"ETag": etag, "Cache-Control": "private, max-age=3600"}
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=cache_headers)
+    try:
+        png_bytes, _, _, _ = render_pdf_page_png(
+            data, record.sha256, page_number, scale=scale
+        )
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail="找不到指定的 PDF 页。") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="无法渲染 PDF 页图。") from exc
+    return Response(content=png_bytes, media_type="image/png", headers=cache_headers)
+
+
+@router.get(
+    "/papers/{paper_id}/pages/{page_number}/locate",
+    response_model=PageLocateResponse,
+)
+def locate_paper_page_quote(
+    paper_id: str,
+    page_number: Annotated[int, PathParam(ge=1, le=MAX_PDF_PAGES)],
+    runtime: RuntimeDep,
+    quote: Annotated[str | None, Query(max_length=1200)] = None,
+    fallback: Annotated[str | None, Query(max_length=1200)] = None,
+    box: Annotated[str | None, Query(max_length=120)] = None,
+    quad: Annotated[str | None, Query(max_length=200)] = None,
+) -> PageLocateResponse:
+    record = runtime.get_papers([paper_id])[0]
+    data = verified_pdf_data(record)
+    try:
+        result = locate_pdf_quote(
+            data,
+            page_number,
+            quote=quote,
+            fallback_text=fallback,
+            box=box,
+            quad=quad,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="引文定位参数无效。") from exc
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail="找不到指定的 PDF 页。") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="无法解析 PDF 页内引文。") from exc
+    return PageLocateResponse(
+        paper_id=record.paper_id,
+        page=result.page,
+        page_count=result.page_count,
+        width=result.width,
+        height=result.height,
+        strategy=result.strategy,
+        matches=result.matches,
+    )
+
+
+@router.post("/papers/{paper_id}/refresh-metadata", response_model=PaperResponse)
+def refresh_paper_metadata(
+    paper_id: str,
+    runtime: RuntimeDep,
+    payload: Annotated[RefreshMetadataRequest | None, Body()] = None,
+) -> PaperResponse:
+    req = payload if payload is not None else RefreshMetadataRequest()
+    record = runtime.get_papers([paper_id])[0]
+    verified_pdf_data(record)
+    try:
+        meta = extract_pdf_metadata(
+            Path(record.pdf_path),
+            title_fallback=record.title,
+        )
+    except PaperPDFError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    updated = runtime.library.update_metadata(
+        record.paper_id,
+        title=meta.title,
+        authors=meta.authors,
+        year=meta.year,
+        page_count=meta.page_count,
+        abstract=meta.abstract,
+        update_title=req.update_title,
+        force_title=req.force_title,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="找不到该论文。")
+    return paper_response(updated)
 
 
 @router.post("/papers", status_code=201, responses={200: {"model": UploadResponse}})

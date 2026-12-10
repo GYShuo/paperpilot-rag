@@ -19,6 +19,9 @@ import { closeSourcePane, paperPdfLink, syncPaperPdfLink } from "./viewer.js";
 
 let importTimer;
 let importRefresh = 0;
+let runtimeConfig = null;
+let runtimeBusy = false;
+let runtimeLoadGen = 0;
 
 export function shortModelName(name) {
   return String(name || "").split(/[\\/]/).filter(Boolean).at(-1) || String(name || "");
@@ -119,6 +122,214 @@ export function matchesPaperTitle(title, query) {
   if (!/^[a-z]{2,}$/.test(query)) return false;
   const words = lowerTitle.match(/[\p{L}\p{N}]+/gu) || [];
   return words.map((word) => word[0]).join("").includes(query);
+}
+
+export function matchesPaper(paper, query) {
+  const normalizedQuery = String(query || "").trim().toLowerCase();
+  if (!normalizedQuery) return true;
+  if (matchesPaperTitle(paper?.title || "", normalizedQuery)) return true;
+  if ((paper?.authors || "").toLowerCase().includes(normalizedQuery)) return true;
+  return String(paper?.year ?? "").includes(normalizedQuery);
+}
+
+function setRuntimePopoverStatus(text, isError = false) {
+  const status = get("runtime-popover-status");
+  if (!status) return;
+  status.textContent = text;
+  status.classList.toggle("error", Boolean(isError && text));
+}
+
+function setRuntimeControlsBusy(busy) {
+  const profiles = get("runtime-profiles");
+  if (profiles) {
+    for (const btn of profiles.querySelectorAll(".runtime-profile-btn")) {
+      if (busy) btn.disabled = true;
+      else if (btn.dataset.configured !== "false") btn.disabled = false;
+    }
+  }
+  const presets = get("runtime-reranker-presets");
+  if (presets) {
+    for (const btn of presets.querySelectorAll(".runtime-preset-btn")) {
+      btn.disabled = busy;
+    }
+  }
+  const toggle = get("runtime-reranker-toggle");
+  if (toggle) toggle.disabled = busy;
+  const topN = get("runtime-reranker-top-n");
+  if (topN) topN.disabled = busy;
+  const applyTopN = get("runtime-apply-top-n");
+  if (applyTopN) applyTopN.disabled = busy;
+  const probeBtn = get("runtime-probe-btn");
+  if (probeBtn) probeBtn.disabled = busy;
+}
+
+export function renderRuntimePopover(runtimeCfg) {
+  if (!runtimeCfg) return;
+  runtimeConfig = runtimeCfg;
+
+  const profilesBox = get("runtime-profiles");
+  if (profilesBox) {
+    profilesBox.replaceChildren();
+    for (const profile of runtimeCfg.profiles || []) {
+      const btn = element("button", "", "runtime-profile-btn");
+      btn.type = "button";
+      btn.dataset.profileId = profile.id || "";
+      btn.dataset.configured = String(Boolean(profile.configured));
+      btn.classList.toggle("is-active", Boolean(profile.active));
+      btn.setAttribute("aria-pressed", String(Boolean(profile.active)));
+      if (!profile.configured) {
+        btn.disabled = true;
+        btn.title = profile.detail || "配置无效";
+      } else if (runtimeBusy) {
+        btn.disabled = true;
+      }
+
+      const labelNode = element("span", profile.label || profile.id || "", "runtime-profile-label");
+      const metaNode = element("span", "", "runtime-profile-meta");
+      if (profile.model) {
+        metaNode.append(element("span", shortModelName(profile.model), "pill-badge"));
+      }
+      const badgeText = profile.active
+        ? "当前"
+        : !profile.configured
+          ? "未配置"
+          : profile.connection === "loopback"
+            ? "本机"
+            : "远程";
+      const badge = element(
+        "span",
+        badgeText,
+        profile.active ? "pill-badge pill-badge-accent" : "pill-badge",
+      );
+      metaNode.append(badge);
+      btn.append(labelNode, metaNode);
+
+      btn.addEventListener("click", () => {
+        if (!profile.configured || runtimeBusy) return;
+        void updateRuntimeConfig({ profile_id: profile.id });
+      });
+      profilesBox.append(btn);
+    }
+  }
+
+  const retrieval = runtimeCfg.retrieval || {};
+  const embeddingNode = get("runtime-embedding-model");
+  if (embeddingNode) {
+    const fullEmbedding = retrieval.embedding_model || "";
+    embeddingNode.textContent = fullEmbedding ? shortModelName(fullEmbedding) : "—";
+    embeddingNode.title = fullEmbedding;
+  }
+
+  const toggle = get("runtime-reranker-toggle");
+  if (toggle) {
+    toggle.checked = Boolean(retrieval.reranker_enabled);
+    toggle.disabled = runtimeBusy;
+  }
+
+  const presetsBox = get("runtime-reranker-presets");
+  if (presetsBox) {
+    presetsBox.replaceChildren();
+    for (const preset of retrieval.reranker_presets || []) {
+      const btn = element("button", "", "runtime-preset-btn");
+      btn.type = "button";
+      btn.dataset.rerankerModel = preset.id || "";
+      const isActive = preset.id === retrieval.reranker_model;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+      btn.disabled = runtimeBusy;
+      btn.append(element("span", preset.label || shortModelName(preset.id), "runtime-preset-label"));
+      if (isActive) {
+        btn.append(element("span", "当前", "pill-badge pill-badge-accent"));
+      }
+      btn.addEventListener("click", () => {
+        if (runtimeBusy) return;
+        void updateRuntimeConfig({ reranker_model: preset.id, reranker_enabled: true });
+      });
+      presetsBox.append(btn);
+    }
+  }
+
+  const topNInput = get("runtime-reranker-top-n");
+  if (topNInput) {
+    topNInput.value = retrieval.reranker_top_n != null ? String(retrieval.reranker_top_n) : "";
+    topNInput.disabled = runtimeBusy;
+  }
+
+  const applyTopN = get("runtime-apply-top-n");
+  if (applyTopN) applyTopN.disabled = runtimeBusy;
+  const probeBtn = get("runtime-probe-btn");
+  if (probeBtn) probeBtn.disabled = runtimeBusy;
+
+  if (runtimeCfg.health) {
+    showModelHealth(runtimeCfg.health);
+  }
+}
+
+export async function loadRuntimeConfig({ probe = false } = {}) {
+  const gen = ++runtimeLoadGen;
+  setRuntimePopoverStatus(probe ? "正在检测模型连接…" : "正在加载配置…");
+  if (probe) setRuntimeControlsBusy(true);
+  try {
+    const path = probe ? "/model/runtime?probe=true" : "/model/runtime";
+    const data = await request(path);
+    if (gen !== runtimeLoadGen) return null;
+    renderRuntimePopover(data);
+    if (probe) {
+      setRuntimePopoverStatus(
+        data.health?.ready ? "连接正常 · 模型服务已就绪" : (data.health?.detail || "模型服务不可用"),
+        !data.health?.ready,
+      );
+    } else {
+      setRuntimePopoverStatus("");
+    }
+    return data;
+  } catch (error) {
+    if (gen === runtimeLoadGen) {
+      setRuntimePopoverStatus(error.message || "无法读取模型配置", true);
+    }
+    return null;
+  } finally {
+    if (probe && gen === runtimeLoadGen && !runtimeBusy) {
+      setRuntimeControlsBusy(false);
+    }
+  }
+}
+
+export async function updateRuntimeConfig(payload) {
+  if (runtimeBusy) return null;
+  runtimeBusy = true;
+  setRuntimeControlsBusy(true);
+  setRuntimePopoverStatus("正在应用配置…");
+  try {
+    const updated = await request("/model/runtime", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    runtimeBusy = false;
+    renderRuntimePopover(updated);
+    setRuntimePopoverStatus("配置已生效");
+    return updated;
+  } catch (error) {
+    runtimeBusy = false;
+    if (runtimeConfig) renderRuntimePopover(runtimeConfig);
+    else setRuntimeControlsBusy(false);
+    setRuntimePopoverStatus(error.message || "配置应用失败", true);
+    return null;
+  }
+}
+
+export function setRuntimePopoverOpen(open, { restoreFocus = false } = {}) {
+  const popover = get("runtime-popover");
+  const statusBtn = get("model-status");
+  if (!popover || !statusBtn) return;
+  popover.hidden = !open;
+  statusBtn.setAttribute("aria-expanded", String(open));
+  if (open) {
+    void loadRuntimeConfig({ probe: false });
+  } else if (restoreFocus) {
+    statusBtn.focus();
+  }
 }
 
 export function closeInlinePanels(entry) {
@@ -373,10 +584,29 @@ export function renderPapers() {
   renderReindexBanner();
   const list = get("papers");
   const query = get("filter").value.trim().toLowerCase();
+  const sortBy = get("paper-sort")?.value || "default";
   const visible = state.papers.filter(
     (paper) => paper.status !== "archived" || get("show-archived").checked,
   );
-  const papers = visible.filter((paper) => matchesPaperTitle(paper.title, query));
+  const papers = visible.filter((paper) => matchesPaper(paper, query));
+  if (sortBy === "recent") {
+    papers.sort(
+      (a, b) =>
+        String(b.created_at || "").localeCompare(String(a.created_at || "")) ||
+        String(b.paper_id || "").localeCompare(String(a.paper_id || "")),
+    );
+  } else if (sortBy === "year_desc") {
+    papers.sort(
+      (a, b) =>
+        (b.year ?? -1) - (a.year ?? -1) ||
+        String(b.created_at || "").localeCompare(String(a.created_at || "")) ||
+        String(b.paper_id || "").localeCompare(String(a.paper_id || "")),
+    );
+  } else if (sortBy === "title_asc") {
+    papers.sort((a, b) =>
+      String(a.title || "").localeCompare(String(b.title || ""), "en", { sensitivity: "base" }),
+    );
+  }
   state.displayedPapers = papers;
   list.replaceChildren();
   if (state.listError) {
@@ -395,6 +625,7 @@ export function renderPapers() {
     const label = element("label", "", "paper");
     const checkbox = element("input");
     const title = element("span", paper.title, "paper-title");
+    title.title = paper.abstract ? `${paper.title}\n\n${paper.abstract}` : paper.title;
     checkbox.type = "checkbox";
     checkbox.disabled = paper.status !== "ready";
     checkbox.checked = state.selected.has(paper.paper_id);
@@ -426,8 +657,45 @@ export function renderPapers() {
     label.append(checkbox, title);
     entry.append(label);
 
+    if (paper.year || paper.page_count || paper.authors || paper.abstract) {
+      const metaRow = element("div", "", "paper-meta-row");
+      if (paper.year) {
+        metaRow.append(element("span", String(paper.year), "paper-meta-pill"));
+      }
+      if (paper.page_count) {
+        metaRow.append(element("span", `${paper.page_count} 页`, "paper-meta-pill"));
+      }
+      if (paper.authors) {
+        const authorsPill = element("span", paper.authors, "paper-meta-pill paper-meta-authors");
+        authorsPill.title = paper.authors;
+        metaRow.append(authorsPill);
+      }
+      let abstractPreview = null;
+      if (paper.abstract) {
+        const abstractToggle = element("button", "摘要", "paper-abstract-toggle");
+        abstractToggle.type = "button";
+        abstractToggle.setAttribute("aria-expanded", "false");
+        abstractPreview = element("p", paper.abstract, "paper-abstract-preview");
+        abstractPreview.hidden = true;
+        abstractToggle.addEventListener("click", () => {
+          const nextHidden = !abstractPreview.hidden;
+          abstractPreview.hidden = nextHidden;
+          abstractToggle.setAttribute("aria-expanded", String(!nextHidden));
+        });
+        metaRow.append(abstractToggle);
+      }
+      entry.append(metaRow);
+      if (abstractPreview) entry.append(abstractPreview);
+    }
+
     const actions = element("div", "", "paper-actions");
-    const pdfLink = paperPdfLink(paper.paper_id, "");
+    const pdfLink = paperPdfLink(
+      paper.paper_id,
+      "",
+      paper.reading_page || 1,
+      null,
+      { split: true, paperTitle: paper.title },
+    );
     pdfLink.id = `paper-source-${paper.paper_id}`;
     syncPaperPdfLink(pdfLink, paper);
     actions.append(pdfLink);
@@ -437,6 +705,60 @@ export function renderPapers() {
     notebook.setAttribute("aria-label", `查看笔记 · ${paper.title}`);
     notebook.addEventListener("click", () => showNotebook(paper.paper_id, paper.title, notebook));
     actions.append(notebook);
+
+    const refreshMetaBtn = element(
+      "button",
+      "刷新元数据",
+      "link-button paper-secondary-action paper-refresh-meta-trigger",
+    );
+    refreshMetaBtn.type = "button";
+    refreshMetaBtn.setAttribute("aria-label", `刷新元数据 · ${paper.title}`);
+    refreshMetaBtn.addEventListener("click", async () => {
+      if (refreshMetaBtn.disabled) return;
+      refreshMetaBtn.disabled = true;
+      try {
+        const updated = await request(
+          `/papers/${encodeURIComponent(paper.paper_id)}/refresh-metadata`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ update_title: true }),
+          },
+        );
+        paper.title = updated.title;
+        paper.authors = updated.authors ?? "";
+        paper.year = updated.year ?? null;
+        paper.page_count = updated.page_count ?? null;
+        paper.abstract = updated.abstract ?? "";
+        if (getNotebookState()?.paperId === paper.paper_id) {
+          const nbTitle = get("notebook-title");
+          if (nbTitle) nbTitle.textContent = updated.title;
+        }
+        if (sourcePaneState.paperId === paper.paper_id) {
+          sourcePaneState.title = updated.title;
+          const spTitle = get("source-pane-title");
+          if (spTitle) spTitle.textContent = updated.title;
+        }
+        const topicSession = getTopicSession();
+        if (topicSession?.papers) {
+          const match = topicSession.papers.find((item) => item.paper_id === paper.paper_id);
+          if (match) {
+            match.title = updated.title;
+            match.authors = updated.authors ?? "";
+            match.year = updated.year ?? null;
+            match.page_count = updated.page_count ?? null;
+            match.abstract = updated.abstract ?? "";
+          }
+          if (getReadingPanel() === "topics") hooks.renderTopicPapers?.(topicSession);
+        }
+        uploadNote(`已刷新元数据 · ${updated.title}`);
+        renderPapers();
+      } catch (error) {
+        refreshMetaBtn.disabled = false;
+        uploadNote(error.message, true);
+      }
+    });
+    actions.append(refreshMetaBtn);
 
     const renameBtn = element("button", "重命名", "link-button paper-secondary-action paper-rename-trigger");
     renameBtn.type = "button";
@@ -598,6 +920,65 @@ export function initLibraryListeners() {
     void refreshModel();
   });
 
+  get("model-status")?.addEventListener("click", () => {
+    const popover = get("runtime-popover");
+    if (!popover) return;
+    setRuntimePopoverOpen(popover.hidden);
+  });
+
+  get("runtime-popover-close")?.addEventListener("click", () => {
+    setRuntimePopoverOpen(false, { restoreFocus: true });
+  });
+
+  get("runtime-reranker-toggle")?.addEventListener("change", (event) => {
+    const checked = Boolean(event.currentTarget?.checked);
+    void updateRuntimeConfig({ reranker_enabled: checked });
+  });
+
+  const submitTopN = () => {
+    const input = get("runtime-reranker-top-n");
+    if (!input) return;
+    const raw = Number(input.value);
+    if (!Number.isInteger(raw) || raw < 1 || raw > 200) {
+      setRuntimePopoverStatus("精排 Top-N 需为 1 到 200 的整数", true);
+      input.focus();
+      return;
+    }
+    void updateRuntimeConfig({ reranker_top_n: raw });
+  };
+
+  get("runtime-apply-top-n")?.addEventListener("click", submitTopN);
+  get("runtime-reranker-top-n")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submitTopN();
+    }
+  });
+
+  get("runtime-probe-btn")?.addEventListener("click", () => {
+    if (runtimeBusy) return;
+    void loadRuntimeConfig({ probe: true });
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const popover = get("runtime-popover");
+    if (popover && !popover.hidden) {
+      event.preventDefault();
+      setRuntimePopoverOpen(false, { restoreFocus: true });
+    }
+  });
+
+  document.addEventListener("click", (event) => {
+    const popover = get("runtime-popover");
+    const statusBtn = get("model-status");
+    if (!popover || popover.hidden || !statusBtn) return;
+    if (event.target && event.target.isConnected === false) return;
+    if (!popover.contains(event.target) && !statusBtn.contains(event.target)) {
+      setRuntimePopoverOpen(false);
+    }
+  });
+
   compact.addEventListener("change", (event) => {
     if (event.matches) showLibrary(false);
   });
@@ -608,6 +989,7 @@ export function initLibraryListeners() {
 
   get("filter").addEventListener("input", renderPapers);
   get("show-archived").addEventListener("change", renderPapers);
+  get("paper-sort")?.addEventListener("change", renderPapers);
 
   get("select").addEventListener("click", () => {
     for (const paper of state.displayedPapers) {

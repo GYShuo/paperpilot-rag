@@ -69,7 +69,7 @@ export function renderTopicEvidence(editor) {
       match[0],
       citation.page_number,
       citation.location_url,
-      { split: true, paperTitle: citation.paper_title },
+      { split: true, paperTitle: citation.paper_title, quote: citation.text || "" },
     );
     link.title = `${citation.paper_title} · 第 ${citation.page_number} 页`;
     text.append(link);
@@ -160,7 +160,7 @@ export function topicSearchHit(hit, query) {
       hit.location_url ? `定位表格行 · ${place}` : `对照原文 · ${place}`,
       hit.page_number,
       hit.location_url,
-      { split: true, paperTitle: hit.title },
+      { split: true, paperTitle: hit.title, quote: hit.snippet || "" },
     ));
   } else {
     const open = element("button", hit.kind === "summary" ? "打开小结" : "打开笔记", "link-button");
