@@ -19,14 +19,28 @@ def _node_bin() -> str:
     return shutil.which("node") or "/opt/homebrew/bin/node"
 
 
+JS_FILES = (
+    "state.js",
+    "api.js",
+    "viewer.js",
+    "library.js",
+    "notebook.js",
+    "topics.js",
+    "qa.js",
+    "main.js",
+)
+
+
 def test_workspace_js_syntax_valid():
-    result = subprocess.run(
-        [_node_bin(), "--check", str(WEB_DIR / "workspace.js")],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
+    assert not (WEB_DIR / "workspace.js").exists()
+    for filename in JS_FILES:
+        result = subprocess.run(
+            [_node_bin(), "--check", str(WEB_DIR / "js" / filename)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, f"{filename}: {result.stderr}"
 
 
 def test_workspace_routes_capsule_css_and_pdf_location_csp():
@@ -48,9 +62,28 @@ def test_workspace_routes_capsule_css_and_pdf_location_csp():
         'id="split-open-tab"',
         'id="close-source-pane"',
         'id="toggle-source-pane"',
+        'id="reindex-banner"',
         'id="send"',
+        "/workspace/css/tokens.css",
+        "/workspace/css/layout.css",
+        "/workspace/css/library.css",
+        "/workspace/css/qa.css",
+        "/workspace/css/panels.css",
+        "/workspace/css/responsive.css",
+        "/workspace/js/main.js",
     ):
         assert expected in html
+
+    css_resp = client.get("/workspace/css/tokens.css")
+    assert css_resp.status_code == 200
+    assert css_resp.headers["content-type"].startswith("text/css")
+    assert client.get("/workspace/css/unknown.css").status_code == 404
+
+    js_resp = client.get("/workspace/js/main.js")
+    assert js_resp.status_code == 200
+    assert js_resp.headers["content-type"].startswith("application/javascript")
+    assert client.get("/workspace/js/unknown.js").status_code == 404
+    assert client.get("/workspace/app.js").status_code == 200
 
     css = client.get("/workspace/styles.css").text
     assert "--radius-pill: 999px;" in css
@@ -59,6 +92,9 @@ def test_workspace_routes_capsule_css_and_pdf_location_csp():
     assert ".model-status.is-ready" in css
     assert ".model-status.is-unavailable" in css
     assert ".send.is-stop" in css
+    assert ".paper-reindex-badge" in css
+    assert ".paper-reindex-needed" in css
+    assert ".reindex-banner" in css
 
     with pymupdf.open() as document:
         page = document.new_page(width=400, height=300)
@@ -82,17 +118,15 @@ def test_workspace_routes_capsule_css_and_pdf_location_csp():
 def test_workspace_js_e2e_dom_interactions(tmp_path):
     harness_path = tmp_path / "workspace_e2e.mjs"
     index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
-    workspace_js = (WEB_DIR / "workspace.js").read_text(encoding="utf-8")
 
     harness = r"""
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import vm from "node:vm";
+import { pathToFileURL } from "node:url";
 
 const htmlPath = process.argv[2];
-const jsPath = process.argv[3];
+const mainJsPath = process.argv[3];
 const html = fs.readFileSync(htmlPath, "utf8");
-const jsCode = fs.readFileSync(jsPath, "utf8");
 
 class ClassList {
   constructor(el) {
@@ -614,6 +648,7 @@ let papersDb = [
   { paper_id: "p1", title: "Portal Reset Study", status: "ready", created_at: "2026-01-01T00:00:00Z", reading_page: null },
   { paper_id: "p2", title: "Archived Study", status: "archived", created_at: "2026-01-01T00:00:00Z", reading_page: 3 },
 ];
+let importsDb = [];
 let askMode = "abortable";
 
 const fakeFetch = async (url, options = {}) => {
@@ -628,7 +663,25 @@ const fakeFetch = async (url, options = {}) => {
     return jsonResponse(structuredClone(papersDb));
   }
   if (url === "/paper-imports") {
-    return jsonResponse([]);
+    return jsonResponse(structuredClone(importsDb));
+  }
+  if (url === "/papers/p3/reindex" && method === "POST") {
+    const p = papersDb.find((x) => x.paper_id === "p3");
+    if (p) {
+      p.needs_reindex = false;
+      delete p.active_embedding_model;
+      p.embedding_model = "BAAI/bge-base-en-v1.5";
+    }
+    const job = {
+      paper_id: "p3",
+      filename: "Legacy Index Paper",
+      status: "ready",
+      error: null,
+      attempts: 1,
+      kind: "rebuild",
+    };
+    importsDb = [job];
+    return jsonResponse(job, 202);
   }
   if (url.startsWith("/reading-history")) {
     return jsonResponse({ entries: [], next_before: null });
@@ -778,6 +831,16 @@ const fakeFetch = async (url, options = {}) => {
         'event: error\ndata: {"status":429,"code":"model_rate_limited","detail":"模型服务达到请求限额，请稍后重试。","retry_after":"15"}\n\n',
       ]);
     }
+    if (askMode === "index_model_mismatch") {
+      const p3 = papersDb.find((x) => x.paper_id === "p3");
+      if (p3) {
+        p3.needs_reindex = true;
+        p3.active_embedding_model = "BAAI/bge-base-en-v1.5";
+      }
+      return sseResponse([
+        'event: error\ndata: {"status":409,"code":"index_model_mismatch","detail":"当前配置的向量模型与论文索引不匹配（sentence-transformers/all-MiniLM-L6-v2 -> BAAI/bge-base-en-v1.5），需重建索引后再提问。"}\n\n',
+      ]);
+    }
   }
   throw new Error(`Unexpected fetch: ${method} ${url}`);
 };
@@ -788,44 +851,37 @@ const fakeWindow = {
   prompt: () => { throw new Error("window.prompt should not be used for paper rename"); },
 };
 
-const context = vm.createContext({
-  window: fakeWindow,
-  document: doc,
-  fetch: fakeFetch,
-  AbortController,
-  FormData: class FormData { append() {} },
-  Blob,
-  URL,
-  URLSearchParams,
-  TextDecoder,
-  Intl,
-  Set,
-  Map,
-  Array,
-  Object,
-  String,
-  Number,
-  Boolean,
-  Date,
-  RegExp,
-  Error,
-  Math,
-  JSON,
-  setTimeout,
-  clearTimeout,
-  matchMedia: () => ({ matches: false, addEventListener() {} }),
-  console: {
-    log: () => {},
-    info: () => {},
-    warn: () => {},
-    error: (...args) => consoleErrors.push(args.map(String).join(" ")),
-  },
-});
+const savedGlobals = new Map();
+const origConsoleError = console.error;
+function setGlobal(key, value) {
+  if (!savedGlobals.has(key)) {
+    savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  }
+  Object.defineProperty(globalThis, key, {
+    value,
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  });
+}
+
+setGlobal("window", fakeWindow);
+setGlobal("document", doc);
+setGlobal("fetch", fakeFetch);
+setGlobal("AbortController", AbortController);
+setGlobal("FormData", class FormData { append() {} });
+setGlobal("Blob", Blob);
+setGlobal("URL", URL);
+setGlobal("URLSearchParams", URLSearchParams);
+setGlobal("TextDecoder", TextDecoder);
+setGlobal("Intl", Intl);
+setGlobal("matchMedia", () => ({ matches: false, addEventListener() {} }));
+console.error = (...args) => consoleErrors.push(args.map(String).join(" "));
 
 const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
 try {
-  vm.runInContext(jsCode, context);
+  await import(pathToFileURL(mainJsPath).href);
   await flush(30);
 
   // Test unconfigured state -> unavailable -> retry -> ready
@@ -1020,8 +1076,81 @@ try {
   p2Card.querySelector(".paper-delete-confirm-btn").click();
   await flush(30);
   assert.equal(doc.getElementById("papers").querySelector('[data-paper-id="p2"]'), null);
+
+  // 8. Index model mismatch badge, reindex banner, rebuild-all, and QA refreshPapers()
+  const { refreshPapers } = await import(new URL("./library.js", pathToFileURL(mainJsPath).href).href);
+  papersDb = [
+    {
+      paper_id: "p3",
+      title: "Legacy Index Paper",
+      status: "ready",
+      created_at: "2026-01-01T00:00:00Z",
+      reading_page: null,
+      needs_reindex: false,
+      embedding_model: "sentence-transformers/all-MiniLM-L6-v2",
+    },
+  ];
+  await refreshPapers();
+  const reindexBanner = doc.getElementById("reindex-banner");
+  assert.equal(reindexBanner.hidden, true);
+
+  const p3CardInitial = doc.getElementById("papers").querySelector('[data-paper-id="p3"]');
+  assert.ok(p3CardInitial);
+  assert.equal(p3CardInitial.querySelector(".paper-reindex-badge"), null);
+  p3CardInitial.querySelector("input").click();
+
+  askMode = "index_model_mismatch";
+  qInput.value = "What is the dataset size?";
+  qInput.dispatchEvent(new FakeEvent("input"));
+  doc.getElementById("ask").requestSubmit();
+  await flush(40);
+
+  assert.match(doc.getElementById("messages").textContent, /索引需重建/);
+  assert.equal(reindexBanner.hidden, false);
+  assert.match(reindexBanner.textContent, /1 篇论文的索引与当前向量模型不匹配，需重建索引。/);
+
+  const p3CardMismatched = doc.getElementById("papers").querySelector('[data-paper-id="p3"]');
+  assert.ok(p3CardMismatched);
+  const badge = p3CardMismatched.querySelector(".paper-reindex-badge");
+  assert.ok(badge);
+  assert.equal(badge.textContent, "需重建索引");
+  assert.match(badge.title, /all-MiniLM-L6-v2/);
+  assert.match(badge.title, /bge-base-en-v1\.5/);
+  const reindexBtn = [...p3CardMismatched.querySelectorAll(".paper-actions button")]
+    .find((b) => b.textContent === "重建索引");
+  assert.ok(reindexBtn);
+  assert.equal(reindexBtn.classList.contains("paper-reindex-needed"), true);
+  assert.equal(reindexBtn.classList.contains("paper-secondary-action"), false);
+
+  const rebuildAllBtn = reindexBanner.querySelector(".reindex-banner-action");
+  assert.ok(rebuildAllBtn);
+  rebuildAllBtn.click();
+  await flush(40);
+
+  assert.equal(
+    requests.some((req) => req.url === "/papers/p3/reindex" && req.method === "POST"),
+    true,
+  );
+  assert.equal(reindexBanner.hidden, true);
+  const p3CardReindexed = doc.getElementById("papers").querySelector('[data-paper-id="p3"]');
+  assert.ok(p3CardReindexed);
+  assert.equal(p3CardReindexed.querySelector(".paper-reindex-badge"), null);
+  const reindexBtnAfter = [...p3CardReindexed.querySelectorAll(".paper-actions button")]
+    .find((b) => b.textContent === "重建索引");
+  assert.ok(reindexBtnAfter);
+  assert.equal(reindexBtnAfter.classList.contains("paper-reindex-needed"), false);
+  assert.equal(reindexBtnAfter.classList.contains("paper-secondary-action"), true);
 } catch (err) {
   uncaughtErrors.push(err?.stack || String(err));
+} finally {
+  console.error = origConsoleError;
+  for (const [key, desc] of savedGlobals.entries()) {
+    if (desc) {
+      Object.defineProperty(globalThis, key, desc);
+    } else {
+      delete globalThis[key];
+    }
+  }
 }
 
 assert.deepEqual(consoleErrors, [], `Console errors detected: ${consoleErrors.join("; ")}`);
@@ -1035,7 +1164,7 @@ console.log(JSON.stringify({ ok: true, requests: requests.length }));
             _node_bin(),
             str(harness_path),
             str(WEB_DIR / "index.html"),
-            str(WEB_DIR / "workspace.js"),
+            str(WEB_DIR / "js" / "main.js"),
         ],
         capture_output=True,
         text=True,
@@ -1045,6 +1174,13 @@ console.log(JSON.stringify({ ok: true, requests: requests.length }));
     payload = json.loads(proc.stdout.strip().splitlines()[-1])
     assert payload["ok"] is True
     assert payload["requests"] >= 10
-    assert "showModel" in workspace_js
-    assert re.search(r'border-radius:\s*var\(--radius-pill\)', (WEB_DIR / "workspace.css").read_text(encoding="utf-8"))
+    library_js = (WEB_DIR / "js" / "library.js").read_text(encoding="utf-8")
+    tokens_css = (WEB_DIR / "css" / "tokens.css").read_text(encoding="utf-8")
+    all_css = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((WEB_DIR / "css").glob("*.css"))
+    )
+    assert "showModel" in library_js
+    assert "--radius-pill: 999px;" in tokens_css
+    assert re.search(r"border-radius:\s*var\(--radius-pill\)", all_css)
     assert "<!doctype html>" in index_html.lower()

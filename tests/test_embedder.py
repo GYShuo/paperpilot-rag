@@ -7,7 +7,17 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from paper_rag.retrieval.embedder import TextEmbedder, resolve_embed_device
+from paper_rag.retrieval.config import (
+    DEFAULT_MODEL_NAME,
+    RetrievalConfig,
+    canonical_embed_model_name,
+    resolve_embed_model_name,
+)
+from paper_rag.retrieval.embedder import (
+    DEFAULT_QUERY_PREFIXES,
+    TextEmbedder,
+    resolve_embed_device,
+)
 from paper_rag.schemas import EmbeddingWindow
 
 
@@ -399,3 +409,133 @@ def test_text_embedder_rlock_reentrancy_and_concurrent_safety():
         for future in futures:
             result = future.result(timeout=5)
             assert result.dtype == np.float32
+
+
+def test_retrieval_config_canonical_and_readonly_resolution(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("EMBEDDING_QUERY_PREFIX", raising=False)
+    monkeypatch.delenv("EMBEDDING_MAX_SEQ_LENGTH", raising=False)
+    monkeypatch.delenv("RERANKER_ENABLED", raising=False)
+    monkeypatch.delenv("RERANKER_MODEL", raising=False)
+
+    cfg = RetrievalConfig(_env_file=None)
+    assert cfg.embedding_model == DEFAULT_MODEL_NAME
+    assert cfg.embedding_query_prefix is None
+    assert cfg.embedding_max_seq_length is None
+    assert cfg.reranker_enabled is False
+    assert cfg.reranker_model == "BAAI/bge-reranker-base"
+    assert cfg.reranker_top_n == 25
+    assert cfg.reranker_batch_size == 16
+    assert cfg.reranker_allow_fallback is False
+
+    assert (
+        canonical_embed_model_name("  all-MiniLM-L6-v2 ")
+        == "sentence-transformers/all-MiniLM-L6-v2"
+    )
+    assert (
+        canonical_embed_model_name("sentence-transformers/all-MiniLM-L6-v2")
+        == "sentence-transformers/all-MiniLM-L6-v2"
+    )
+    assert canonical_embed_model_name(" fake-model ") == "fake-model"
+    assert canonical_embed_model_name("fake-model") != canonical_embed_model_name(
+        "another-model"
+    )
+
+    monkeypatch.setenv("EMBEDDING_MODEL", "BAAI/bge-base-en-v1.5")
+    monkeypatch.setenv("EMBEDDING_QUERY_PREFIX", "Represent this sentence: ")
+    monkeypatch.setenv("EMBEDDING_MAX_SEQ_LENGTH", "512")
+    monkeypatch.setenv("RERANKER_ENABLED", "true")
+    monkeypatch.setenv("RERANKER_TOP_N", "30")
+
+    env_cfg = RetrievalConfig(_env_file=None)
+    assert env_cfg.embedding_model == "BAAI/bge-base-en-v1.5"
+    # Trailing space on query prefix must be preserved
+    assert env_cfg.embedding_query_prefix == "Represent this sentence: "
+    assert env_cfg.embedding_max_seq_length == 512
+    assert env_cfg.reranker_enabled is True
+    assert env_cfg.reranker_top_n == 30
+
+    # resolve_embed_model_name must not load sentence_transformers
+    monkeypatch.delitem(sys.modules, "sentence_transformers", raising=False)
+    assert resolve_embed_model_name() == "BAAI/bge-base-en-v1.5"
+    assert resolve_embed_model_name("  Snowflake/snowflake-arctic-embed-m-v1.5  ") == (
+        "Snowflake/snowflake-arctic-embed-m-v1.5"
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected_prefix"),
+    [
+        ("BAAI/bge-base-en-v1.5", DEFAULT_QUERY_PREFIXES["BAAI/bge-base-en-v1.5"]),
+        (
+            "Snowflake/snowflake-arctic-embed-m-v1.5",
+            DEFAULT_QUERY_PREFIXES["Snowflake/snowflake-arctic-embed-m-v1.5"],
+        ),
+        ("intfloat/e5-base-v2", "query: "),
+        ("sentence-transformers/all-MiniLM-L6-v2", ""),
+        ("custom-model", ""),
+    ],
+)
+def test_text_embedder_query_prefixes_and_env_isolation(
+    monkeypatch, tmp_path, model_name, expected_prefix
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PAPERPILOT_EMBED_DEVICE", "cpu")
+    monkeypatch.setenv("EMBEDDING_MODEL", "BAAI/bge-large-en-v1.5")
+    monkeypatch.setenv("EMBEDDING_QUERY_PREFIX", "ENV_PREFIX: ")
+    monkeypatch.setenv("EMBEDDING_MAX_SEQ_LENGTH", "512")
+
+    created_models = []
+
+    def make_model(name, device=None):
+        model = FakeModel()
+        model.max_seq_length = 256
+        created_models.append((name, device, model))
+        return model
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        SimpleNamespace(SentenceTransformer=make_model),
+    )
+
+    # Explicit different model_name must NOT be polluted by EMBEDDING_QUERY_PREFIX / EMBEDDING_MAX_SEQ_LENGTH
+    explicit_embedder = TextEmbedder(model_name=model_name)
+    assert explicit_embedder.query_prefix == expected_prefix
+    assert explicit_embedder.max_seq_length == 256
+
+    # Empty query must raise BEFORE applying prefix
+    with pytest.raises(ValueError, match="Query cannot be empty"):
+        explicit_embedder.encode_query("   ")
+
+    explicit_embedder.encode_query("what is the metric?")
+    assert explicit_embedder.model.last_texts == [
+        f"{expected_prefix}what is the metric?"
+    ]
+
+    # Document and window encoding must NOT apply query prefix
+    explicit_embedder.encode_documents(["passage body"])
+    assert explicit_embedder.model.last_texts == ["passage body"]
+
+    window = make_window("window-0", "window body")
+    explicit_embedder.encode_windows([window], show_progress_bar=False)
+    assert explicit_embedder.model.last_texts == ["window body"]
+
+    # Zero-arg TextEmbedder picks up active env config (model, prefix, max_seq_length)
+    configured_embedder = TextEmbedder()
+    assert configured_embedder.model_name == "BAAI/bge-large-en-v1.5"
+    assert configured_embedder.max_seq_length == 512
+    assert configured_embedder.query_prefix == "ENV_PREFIX: "
+    configured_embedder.encode_query("hello")
+    assert configured_embedder.model.last_texts == ["ENV_PREFIX: hello"]
+
+    # Explicit query_prefix="" forces empty prefix even for BGE
+    no_prefix_embedder = TextEmbedder(
+        model_name="BAAI/bge-base-en-v1.5",
+        query_prefix="",
+        max_seq_length=512,
+    )
+    assert no_prefix_embedder.max_seq_length == 512
+    no_prefix_embedder.encode_query("hello")
+    assert no_prefix_embedder.model.last_texts == ["hello"]

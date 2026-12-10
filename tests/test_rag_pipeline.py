@@ -7,11 +7,17 @@ import pytest
 from paper_rag.generation.answer_parser import AnswerValidationError
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.llm_client import GenerationResult, LLMGenerationError
+from paper_rag.pipeline.paper_comparison import compare_papers
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
 from paper_rag.pipeline.study_evidence import measured_results, study_limitations
 from paper_rag.retrieval.bm25_retriever import BM25RetrievalResult, BM25Retriever
 from paper_rag.retrieval.hybrid_retriever import HybridRetriever
 from paper_rag.retrieval.paper_retriever import PaperRetriever
+from paper_rag.retrieval.reranker import (
+    RerankedRetrievalResult,
+    RerankerUnavailableError,
+)
+from paper_rag.retrieval.windowed_dense_retriever import WindowedDenseRetriever
 from paper_rag.schemas import EmbeddingWindow, SentenceTokenChunk
 
 
@@ -529,3 +535,168 @@ def test_pipeline_reports_actual_budget_overflow(
     result = pipeline.answer("p1", "Adam")
 
     assert result.actual_budget_exceeded is True
+
+
+def test_paper_retriever_reranker_modes_toggle_and_fallback(index_data, query_encoder, llm_client):
+    chunks, windows, embeddings = index_data
+    reranker = Mock()
+    reranker.rerank.side_effect = lambda query, candidates, top_n=25: (
+        RerankedRetrievalResult(
+            rank=1,
+            score=0.99,
+            chunk=candidates[1].chunk,
+            initial_rank=candidates[1].rank,
+            initial_score=candidates[1].score,
+            rerank_score=0.99,
+            dense_rank=getattr(candidates[1], "dense_rank", None),
+            bm25_rank=getattr(candidates[1], "bm25_rank", None),
+        ),
+        RerankedRetrievalResult(
+            rank=2,
+            score=0.10,
+            chunk=candidates[0].chunk,
+            initial_rank=candidates[0].rank,
+            initial_score=candidates[0].score,
+            rerank_score=0.10,
+            dense_rank=getattr(candidates[0], "dense_rank", None),
+            bm25_rank=getattr(candidates[0], "bm25_rank", None),
+        ),
+    )
+
+    base_retriever = PaperRetriever(chunks, windows, embeddings, query_encoder)
+    baseline_hybrid = base_retriever.retrieve("p1", "Adam", mode="hybrid")
+    assert [hit.chunk.chunk_id for hit in baseline_hybrid] == ["c2", "c1"]
+
+    reranked_retriever = PaperRetriever(
+        chunks,
+        windows,
+        embeddings,
+        query_encoder,
+        reranker=reranker,
+        rerank_top_n=2,
+        reranker_allow_fallback=False,
+    )
+
+    # Dense and BM25 modes never call the reranker
+    reranked_retriever.retrieve("p1", "Adam", mode="dense")
+    reranked_retriever.retrieve("p1", "Adam", mode="bm25")
+    reranker.rerank.assert_not_called()
+
+    # use_reranker=False produces bit-identical RRF output
+    disabled = reranked_retriever.retrieve("p1", "Adam", mode="hybrid", use_reranker=False)
+    assert disabled == baseline_hybrid
+    reranker.rerank.assert_not_called()
+
+    # Hybrid with reranker enabled promotes c1 over c2
+    enabled = reranked_retriever.retrieve("p1", "Adam", mode="hybrid")
+    assert [hit.chunk.chunk_id for hit in enabled] == ["c1", "c2"]
+    assert isinstance(enabled[0], RerankedRetrievalResult)
+    reranker.rerank.assert_called_once()
+
+    # Fallback=False raises RerankerUnavailableError on failure
+    broken_reranker = Mock()
+    broken_reranker.rerank.side_effect = RuntimeError("rerank boom")
+    with pytest.raises(RerankerUnavailableError, match="rerank boom"):
+        reranked_retriever.retrieve(
+            "p1",
+            "Adam",
+            mode="hybrid",
+            reranker=broken_reranker,
+            reranker_allow_fallback=False,
+        )
+
+    # Fallback=True logs warning and returns exact RRF tuple
+    recovered = reranked_retriever.retrieve(
+        "p1",
+        "Adam",
+        mode="hybrid",
+        reranker=broken_reranker,
+        reranker_allow_fallback=True,
+    )
+    assert recovered == baseline_hybrid
+
+    # RAGPipeline forwards reranker parameters when provided, and leaves mocks clean when omitted
+    pipeline = RAGPipeline(
+        base_retriever,
+        llm_client,
+        count_words,
+        reranker=reranker,
+        rerank_top_n=2,
+    )
+    result = pipeline.answer("p1", "Adam", mode="hybrid")
+    assert [hit.chunk.chunk_id for hit in result.ranked_results] == ["c1", "c2"]
+
+
+def test_rag_pipeline_does_not_pass_reranker_kwargs_when_inactive(llm_client):
+    chunk = make_chunk("c1", "p1", "Adam")
+    ranked = (BM25RetrievalResult(1, 1.0, chunk),)
+
+    class StrictRetriever:
+        split = "validation"
+
+        def retrieve(self, paper_id, question, mode="hybrid", include_subtables=True):
+            return ranked
+
+    pipeline = RAGPipeline(StrictRetriever(), llm_client, count_words)
+    result = pipeline.answer("p1", "Adam")
+    assert result.ranked_results == ranked
+
+
+def test_compare_papers_forwards_reranker_to_paper_retriever():
+    c1 = make_chunk("c1", "p1", "Paper 1 measured 10 ms.")
+    c2 = make_chunk("c2", "p2", "Paper 2 measured 20 ms.")
+    w1 = make_window(c1, 0, 0, len(c1.text))
+    w2 = make_window(c2, 0, 0, len(c2.text))
+
+    embedder = SimpleNamespace(
+        encode_query=lambda _q: np.asarray([1.0, 0.0], dtype=np.float32)
+    )
+    dense_retriever = WindowedDenseRetriever(embedder)
+    dense_retriever.chunks = [c1, c2]
+    dense_retriever.windows = [w1, w2]
+    dense_retriever.embeddings = np.asarray([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32)
+
+    reranker = Mock()
+    reranker.rerank.side_effect = lambda query, candidates, top_n=25: tuple(
+        RerankedRetrievalResult(
+            rank=idx,
+            score=1.0 / idx,
+            chunk=hit.chunk,
+            initial_rank=hit.rank,
+            initial_score=hit.score,
+            rerank_score=1.0 / idx,
+        )
+        for idx, hit in enumerate(candidates, start=1)
+    )
+
+    llm = Mock()
+    llm.config = SimpleNamespace(api_mode="openai", max_completion_tokens=1536)
+    llm.generate_json.return_value = make_generation(
+        {
+            "claims": [
+                {
+                    "text": "Paper 1 measured 10 ms and Paper 2 measured 20 ms.",
+                    "citations": [
+                        {"evidence_id": "E1", "quote": "10 ms"},
+                        {"evidence_id": "E2", "quote": "20 ms"},
+                    ],
+                }
+            ]
+        }
+    )
+
+    answer = compare_papers(
+        question="Compare the latency of both papers.",
+        retriever=dense_retriever,
+        paper_titles={"p1": "Paper 1", "p2": "Paper 2"},
+        llm_client=llm,
+        count_tokens=count_words,
+        budget=ContextBudget.for_comparison(1536),
+        cited_claims=True,
+        reranker=reranker,
+        rerank_top_n=10,
+    )
+    assert answer.answerable is True
+    assert reranker.rerank.call_count == 2
+    for call in reranker.rerank.call_args_list:
+        assert call.kwargs["top_n"] == 10

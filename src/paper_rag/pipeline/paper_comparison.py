@@ -30,6 +30,7 @@ from paper_rag.pipeline.question_scope import comparison_search_question
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.retrieval.paper_retriever import PaperRetriever
+from paper_rag.retrieval.reranker import CrossEncoderReranker
 from paper_rag.retrieval.windowed_dense_retriever import WindowedDenseRetriever
 
 _SEPARATE_PAPERS = re.compile(
@@ -53,6 +54,9 @@ def compare_papers(
     *,
     cited_claims: bool = False,
     on_stage: Callable[[str], None] | None = None,
+    reranker: CrossEncoderReranker | None = None,
+    rerank_top_n: int = 25,
+    reranker_allow_fallback: bool = False,
 ) -> ValidatedAnswer:
     """Compare selected papers using a validated set of evidence citations."""
     question = question.strip()
@@ -94,6 +98,9 @@ def compare_papers(
         windows=retriever.windows,
         embeddings=retriever.embeddings,
         encode_query=cache(retriever.embedder.encode_query),
+        reranker=reranker,
+        rerank_top_n=rerank_top_n,
+        reranker_allow_fallback=reranker_allow_fallback,
     )
     include_subtables = requests_table_evidence(question)
     paper_rankings = [

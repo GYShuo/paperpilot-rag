@@ -21,6 +21,7 @@ from paper_rag.evaluation.pdf_qa_evaluator import (
     validate_references,
 )
 from paper_rag.generation.config import LLMConfig
+from paper_rag.retrieval.config import RetrievalConfig, resolve_embed_model_name
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -193,6 +194,26 @@ def main() -> int:
                 f"Import the selected benchmark PDFs first. Missing: {', '.join(sorted(missing))}\n",
             )
 
+        retrieval_metadata = None
+        if not args.base_url:
+            retrieval_cfg = RetrievalConfig()
+            retrieval_metadata = {
+                "embedding_model": resolve_embed_model_name(
+                    retrieval_cfg.embedding_model
+                ),
+                "embedding_max_seq_length": retrieval_cfg.embedding_max_seq_length,
+                "reranker_enabled": retrieval_cfg.reranker_enabled,
+                "reranker_model": retrieval_cfg.reranker_model
+                if retrieval_cfg.reranker_enabled
+                else None,
+                "reranker_top_n": retrieval_cfg.reranker_top_n
+                if retrieval_cfg.reranker_enabled
+                else None,
+                "reranker_allow_fallback": retrieval_cfg.reranker_allow_fallback
+                if retrieval_cfg.reranker_enabled
+                else None,
+            }
+
         metadata = {
             "suite": args.suite.name,
             "suite_sha256": suite_digest,
@@ -202,12 +223,18 @@ def main() -> int:
             "index_sha256": None if args.base_url else index_fingerprints(needed),
             "case_ids": [case.id for case in cases],
         }
+        report_metadata = {**metadata, "retrieval": retrieval_metadata}
         if args.resume:
             try:
                 previous = json.loads(args.report.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 parser.error(f"Cannot read checkpoint: {exc}")
             if any(previous.get(key) != value for key, value in metadata.items()):
+                parser.error("Checkpoint settings changed. Choose a new report path.")
+            if (
+                "retrieval" in previous
+                and previous.get("retrieval") != retrieval_metadata
+            ):
                 parser.error("Checkpoint settings changed. Choose a new report path.")
             if previous.get("resume_after"):
                 resume_after = datetime.fromisoformat(previous["resume_after"])
@@ -223,14 +250,14 @@ def main() -> int:
             for case_id, record in records.items()
             if record["outcome"] != "request_error"
         }
-        write_checkpoint(args.report, metadata, cases, records, None)
+        write_checkpoint(args.report, report_metadata, cases, records, None)
         for result, resume_after in run_pending_cases(
             client, cases, suite.papers, completed, args.delay_seconds
         ):
             case_id = result["id"]
             result["attempts"] = records.get(case_id, {}).get("attempts", 0) + 1
             records[case_id] = result
-            write_checkpoint(args.report, metadata, cases, records, resume_after)
+            write_checkpoint(args.report, report_metadata, cases, records, resume_after)
             failed = ", ".join(
                 name for name, ok in result.get("checks", {}).items() if not ok
             )

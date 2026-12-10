@@ -2,6 +2,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from time import perf_counter
+from typing import Any
 
 from paper_rag.generation.answer_parser import (
     AnswerValidationError,
@@ -24,6 +25,7 @@ from paper_rag.generation.prompt_builder import (
 from paper_rag.generation.query_translation import contains_han, english_retrieval_query
 from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.retrieval.paper_retriever import PaperRetriever, RetrievalMode
+from paper_rag.retrieval.reranker import CrossEncoderReranker
 
 
 def _translate_answer(
@@ -116,6 +118,10 @@ class RAGPipeline:
         llm_client: LLMClient,
         count_tokens: Callable[[str], int],
         budget: ContextBudget | None = None,
+        *,
+        reranker: CrossEncoderReranker | None = None,
+        rerank_top_n: int = 25,
+        reranker_allow_fallback: bool = False,
     ) -> None:
         max_completion_tokens = llm_client.config.max_completion_tokens
 
@@ -129,10 +135,16 @@ class RAGPipeline:
                 "Context budget and LLM completion token limits must match."
             )
 
+        if isinstance(rerank_top_n, bool) or not isinstance(rerank_top_n, int) or rerank_top_n <= 0:
+            raise ValueError("rerank_top_n must be a positive integer.")
+
         self.retriever = retriever
         self.llm_client = llm_client
         self.count_tokens = count_tokens
         self.budget = budget
+        self.reranker = reranker
+        self.rerank_top_n = rerank_top_n
+        self.reranker_allow_fallback = reranker_allow_fallback
 
     def answer(
         self,
@@ -147,6 +159,10 @@ class RAGPipeline:
         ]
         | None = None,
         on_stage: Callable[[str], None] | None = None,
+        use_reranker: bool | None = None,
+        reranker: CrossEncoderReranker | None = None,
+        rerank_top_n: int | None = None,
+        reranker_allow_fallback: bool | None = None,
     ) -> RAGResult:
         """Answer a question using retrieved evidence from one paper."""
 
@@ -168,11 +184,32 @@ class RAGPipeline:
             emit_stage("翻译查询")
         query = english_retrieval_query(source_query, self.llm_client)
         emit_stage("检索 1 篇论文")
+        retrieve_kwargs: dict[str, Any] = {}
+        active_reranker = reranker if reranker is not None else self.reranker
+        if active_reranker is not None:
+            retrieve_kwargs["reranker"] = active_reranker
+            retrieve_kwargs["rerank_top_n"] = (
+                rerank_top_n if rerank_top_n is not None else self.rerank_top_n
+            )
+            retrieve_kwargs["reranker_allow_fallback"] = (
+                reranker_allow_fallback
+                if reranker_allow_fallback is not None
+                else self.reranker_allow_fallback
+            )
+        elif use_reranker is True:
+            if rerank_top_n is not None:
+                retrieve_kwargs["rerank_top_n"] = rerank_top_n
+            if reranker_allow_fallback is not None:
+                retrieve_kwargs["reranker_allow_fallback"] = reranker_allow_fallback
+        if use_reranker is not None:
+            retrieve_kwargs["use_reranker"] = use_reranker
+
         ranked_results = self.retriever.retrieve(
             paper_id=paper_id,
             question=query,
             mode=mode,
             include_subtables=requests_table_evidence(question),
+            **retrieve_kwargs,
         )
 
         retrieval_seconds = perf_counter() - retrieval_start

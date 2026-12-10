@@ -19,6 +19,7 @@ from paper_rag.api import main as api
 from paper_rag.api.main import create_app
 from paper_rag.data.paper_library import PaperLibrary
 from paper_rag.generation.config import LLMConfig
+from paper_rag.retrieval.config import RetrievalConfig
 
 
 class _FakeTokenizer:
@@ -76,6 +77,26 @@ def _parse_sse(raw: str) -> list[tuple[str, dict]]:
                 data_lines.append(line[5:].lstrip())
         events.append((event_name, json.loads("\n".join(data_lines))))
     return events
+
+
+@pytest.fixture(autouse=True)
+def _isolate_retrieval_config(monkeypatch):
+    for env_var in (
+        "EMBEDDING_MODEL",
+        "EMBEDDING_QUERY_PREFIX",
+        "EMBEDDING_MAX_SEQ_LENGTH",
+        "RERANKER_ENABLED",
+        "RERANKER_MODEL",
+        "RERANKER_TOP_N",
+        "RERANKER_BATCH_SIZE",
+        "RERANKER_DEVICE",
+        "RERANKER_ALLOW_FALLBACK",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+    isolated = RetrievalConfig(_env_file=None)
+    monkeypatch.setattr("paper_rag.retrieval.config.RetrievalConfig", lambda: isolated)
+    if hasattr(api, "RetrievalConfig"):
+        monkeypatch.setattr(api, "RetrievalConfig", lambda: isolated)
 
 
 @pytest.fixture

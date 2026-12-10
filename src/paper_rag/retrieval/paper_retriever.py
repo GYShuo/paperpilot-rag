@@ -1,5 +1,6 @@
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
+from logging import getLogger
 from pathlib import Path
 from threading import Lock
 from typing import Literal
@@ -12,9 +13,18 @@ from paper_rag.retrieval.hybrid_retriever import (
     HybridRetriever,
     RankedChunkLike,
 )
+from paper_rag.retrieval.reranker import (
+    CrossEncoderReranker,
+    RerankerUnavailableError,
+)
 from paper_rag.retrieval.windowed_dense_retriever import WindowedRetrievalResult
-from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
+from paper_rag.retrieval.windowed_index_store import (
+    IndexModelMismatchError,
+    WindowedIndexStore,
+)
 from paper_rag.schemas import EmbeddingWindow, SentenceTokenChunk
+
+logger = getLogger(__name__)
 
 RetrievalMode = Literal["dense", "bm25", "hybrid"]
 
@@ -35,7 +45,13 @@ class PaperRetriever:
         windows: list[EmbeddingWindow],
         embeddings: np.ndarray,
         encode_query: Callable[[str], np.ndarray],
+        *,
+        reranker: CrossEncoderReranker | None = None,
+        rerank_top_n: int = 25,
+        reranker_allow_fallback: bool = False,
     ) -> None:
+        if isinstance(rerank_top_n, bool) or not isinstance(rerank_top_n, int) or rerank_top_n <= 0:
+            raise ValueError("rerank_top_n must be a positive integer.")
         if not chunks or not windows:
             raise ValueError("Parent chunks and windows cannot be empty.")
 
@@ -118,6 +134,9 @@ class PaperRetriever:
             self._bm25_without_subtables.build_index(regular)
 
         self._hybrid = HybridRetriever()
+        self._reranker = reranker
+        self._rerank_top_n = rerank_top_n
+        self._reranker_allow_fallback = reranker_allow_fallback
 
     @classmethod
     def from_store(
@@ -125,6 +144,10 @@ class PaperRetriever:
         store: WindowedIndexStore,
         embedder: TextEmbedder,
         show_progress_bar: bool = True,
+        *,
+        reranker: CrossEncoderReranker | None = None,
+        rerank_top_n: int = 25,
+        reranker_allow_fallback: bool = False,
     ) -> "PaperRetriever":
         """Restore persisted embeddings without encoding the corpus again."""
 
@@ -133,17 +156,35 @@ class PaperRetriever:
             show_progress_bar=show_progress_bar,
         )
 
-        if manifest["embedding_dimension"] != embedder.dimension:
-            raise ValueError("Embedding dimension does not match saved index.")
+        index_model = manifest.get("model_name") or manifest.get("embedding_model")
+        index_dim = manifest.get("embedding_dimension")
+        if index_dim is not None and index_dim != embedder.dimension:
+            raise IndexModelMismatchError(
+                "Embedding dimension does not match saved index.",
+                index_model=index_model if isinstance(index_model, str) else None,
+                expected_model=embedder.model_name,
+                index_dimension=index_dim if isinstance(index_dim, int) else None,
+                expected_dimension=embedder.dimension,
+            )
 
-        if manifest["max_sequence_length"] != embedder.max_seq_length:
-            raise ValueError("Model sequence length does not match saved index.")
+        index_max_seq = manifest.get("max_sequence_length")
+        if index_max_seq is not None and index_max_seq != embedder.max_seq_length:
+            raise IndexModelMismatchError(
+                "Model sequence length does not match saved index.",
+                index_model=index_model if isinstance(index_model, str) else None,
+                expected_model=embedder.model_name,
+                index_dimension=index_dim if isinstance(index_dim, int) else None,
+                expected_dimension=embedder.dimension,
+            )
 
         return cls(
             chunks=chunks,
             windows=windows,
             embeddings=embeddings,
             encode_query=embedder.encode_query,
+            reranker=reranker,
+            rerank_top_n=rerank_top_n,
+            reranker_allow_fallback=reranker_allow_fallback,
         )
 
     @property
@@ -219,6 +260,10 @@ class PaperRetriever:
         mode: RetrievalMode = "hybrid",
         *,
         include_subtables: bool = True,
+        use_reranker: bool | None = None,
+        reranker: CrossEncoderReranker | None = None,
+        rerank_top_n: int | None = None,
+        reranker_allow_fallback: bool | None = None,
     ) -> tuple[RankedChunkLike, ...]:
         """Return complete within-paper rankings for the selected method."""
 
@@ -260,12 +305,42 @@ class PaperRetriever:
             paper_id=paper_id,
         )
 
-        return tuple(
-            self._hybrid.fuse(
-                dense_results=dense_results,
-                bm25_results=bm25_results,
-            )
+        fused = self._hybrid.fuse(
+            dense_results=dense_results,
+            bm25_results=bm25_results,
         )
+
+        active_reranker = reranker if reranker is not None else self._reranker
+        active_top_n = rerank_top_n if rerank_top_n is not None else self._rerank_top_n
+        allow_fallback = (
+            reranker_allow_fallback
+            if reranker_allow_fallback is not None
+            else self._reranker_allow_fallback
+        )
+
+        if active_reranker is not None and (
+            use_reranker is None or use_reranker is True
+        ):
+            try:
+                return active_reranker.rerank(
+                    question,
+                    fused,
+                    top_n=active_top_n,
+                )
+            except (RerankerUnavailableError, OSError, RuntimeError, ValueError) as exc:
+                if allow_fallback:
+                    logger.warning(
+                        "Cross-Encoder reranker failed; falling back to RRF ranking: %s",
+                        exc,
+                    )
+                    return tuple(fused)
+                if isinstance(exc, RerankerUnavailableError):
+                    raise
+                raise RerankerUnavailableError(
+                    f"Cross-Encoder reranker failed: {exc}"
+                ) from exc
+
+        return tuple(fused)
 
 
 class PaperRetrieverCache:

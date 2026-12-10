@@ -1,0 +1,204 @@
+:root {
+  color-scheme: light;
+
+  /* Shell & Surfaces */
+  --shell-bg: #142033;
+  --shell-bg-hover: #1e2f4a;
+  --shell-border: #253856;
+  --shell-ink: #f8fafc;
+  --shell-muted: #c2d0e4;
+
+  --canvas: #f8fafd;
+  --sidebar: #f1f4f9;
+  --surface: #ffffff;
+  --surface-subtle: #f5f7fb;
+  --surface-hover: #eaeff7;
+
+  /* Borders */
+  --border: #dde4ee;
+  --border-strong: #c5d0e0;
+  --border-accent: #b8ccf6;
+
+  /* Typography */
+  --ink: #0f172a;
+  --ink-secondary: #435166;
+  --ink-muted: #58677d;
+
+  /* Accent & Semantics */
+  --accent: #2554c7;
+  --accent-hover: #1d44a8;
+  --accent-link: #1d47b0;
+  --accent-soft: #ecf2fe;
+  --accent-soft-hover: #dfeafd;
+
+  --ochre-bg: #fef6e4;
+  --ochre-border: #eed7a1;
+  --ochre-ink: #7c4a0d;
+  --amber-dot: #f59e0b;
+
+  --emerald-bg: #e7f6ef;
+  --emerald-border: #a7e3c5;
+  --emerald-ink: #126b49;
+  --emerald-dot: #22c55e;
+
+  --danger-bg: #fef2f2;
+  --danger-border: #f7c7c5;
+  --danger-ink: #b42318;
+
+  /* Scrollbars (>= 3:1 thumb contrast) */
+  --scrollbar-thumb: #8b9bb0;
+  --scrollbar-track: #edf1f7;
+
+  /* Typography Stacks */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco,
+    Consolas, monospace;
+
+  /* Radii & Elevation (Capsule Controls + Soft Card Radii) */
+  --radius-pill: 999px;
+  --radius-sm: 14px;
+  --radius-md: 16px;
+  --radius-lg: 20px;
+  --radius-xl: 24px;
+  --shadow-xs: 0 1px 2px rgb(15 23 42 / 0.05);
+  --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.04), 0 4px 12px rgb(15 23 42 / 0.05);
+  --shadow-composer: 0 2px 6px rgb(15 23 42 / 0.05), 0 12px 32px rgb(15 23 42 / 0.08);
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --header-h: 58px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  color: var(--ink);
+  background: var(--canvas);
+  font-family: var(--font-sans);
+  font-size: 14.5px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  accent-color: var(--accent);
+  caret-color: var(--accent);
+}
+
+::selection {
+  background: #cfe0ff;
+  color: #0b1f4d;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+a {
+  color: var(--accent-link);
+  text-decoration: none;
+  text-underline-offset: 0.2em;
+  text-decoration-thickness: 1.5px;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+:focus-visible {
+  outline: 2.5px solid var(--accent);
+  outline-offset: 2px;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+p {
+  margin: 0;
+}
+
+/* Scrollbar theming */
+.paper-list,
+.import-list,
+.thread,
+.notebook,
+.topic-candidates {
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: auto;
+}
+
+@supports not (scrollbar-color: auto) {
+  .paper-list::-webkit-scrollbar,
+  .import-list::-webkit-scrollbar,
+  .thread::-webkit-scrollbar,
+  .notebook::-webkit-scrollbar,
+  .topic-candidates::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  .paper-list::-webkit-scrollbar-thumb,
+  .import-list::-webkit-scrollbar-thumb,
+  .thread::-webkit-scrollbar-thumb,
+  .notebook::-webkit-scrollbar-thumb,
+  .topic-candidates::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: var(--radius-pill);
+    border: 2px solid var(--scrollbar-track);
+  }
+
+  .paper-list::-webkit-scrollbar-track,
+  .import-list::-webkit-scrollbar-track,
+  .thread::-webkit-scrollbar-track,
+  .notebook::-webkit-scrollbar-track,
+  .topic-candidates::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* Icons */
+.icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.icon-sm {
+  width: 14px;
+  height: 14px;
+}
+

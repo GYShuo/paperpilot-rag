@@ -5,7 +5,10 @@ import numpy as np
 from paper_rag.data.paper_library import PaperLibrary
 from paper_rag.retrieval.embedder import TextEmbedder
 from paper_rag.retrieval.windowed_dense_retriever import WindowedDenseRetriever
-from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
+from paper_rag.retrieval.windowed_index_store import (
+    IndexModelMismatchError,
+    WindowedIndexStore,
+)
 from paper_rag.schemas import EmbeddingWindow, SentenceTokenChunk
 
 
@@ -49,9 +52,24 @@ def load_library_retriever(
             raise ValueError(
                 f"Index does not match registered paper: {record.paper_id}"
             )
-        if manifest["max_sequence_length"] != embedder.max_seq_length:
-            raise ValueError(
-                f"Index token limit does not match model: {record.paper_id}"
+        index_model = manifest.get("model_name") or manifest.get("embedding_model")
+        index_dim = manifest.get("embedding_dimension")
+        if index_dim is not None and index_dim != embedder.dimension:
+            raise IndexModelMismatchError(
+                f"Embedding dimension does not match saved index: {record.paper_id}",
+                index_model=index_model if isinstance(index_model, str) else None,
+                expected_model=embedder.model_name,
+                index_dimension=index_dim if isinstance(index_dim, int) else None,
+                expected_dimension=embedder.dimension,
+            )
+        index_max_seq = manifest.get("max_sequence_length")
+        if index_max_seq is not None and index_max_seq != embedder.max_seq_length:
+            raise IndexModelMismatchError(
+                f"Index token limit does not match model: {record.paper_id}",
+                index_model=index_model if isinstance(index_model, str) else None,
+                expected_model=embedder.model_name,
+                index_dimension=index_dim if isinstance(index_dim, int) else None,
+                expected_dimension=embedder.dimension,
             )
 
         chunks.extend(stored_chunks)

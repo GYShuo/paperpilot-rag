@@ -5,7 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#142033">
 <title>PaperPilot · 论文问答</title>
-<link rel="stylesheet" href="/workspace/styles.css">
+<link rel="stylesheet" href="/workspace/css/tokens.css">
+<link rel="stylesheet" href="/workspace/css/layout.css">
+<link rel="stylesheet" href="/workspace/css/library.css">
+<link rel="stylesheet" href="/workspace/css/qa.css">
+<link rel="stylesheet" href="/workspace/css/panels.css">
+<link rel="stylesheet" href="/workspace/css/responsive.css">
 </head>
 <body>
 <header class="top">
@@ -90,6 +95,8 @@
       <button class="link-button" id="select" type="button" disabled>批量选择</button>
       <button class="link-button link-button-subtle" id="clear" type="button" disabled>清空</button>
     </div>
+
+    <div id="reindex-banner" class="reindex-banner" role="status" hidden></div>
 
     <div class="paper-list" id="papers" aria-label="可选论文">
       <p class="feedback">正在加载论文库…</p>
@@ -378,6 +385,6 @@
   </aside>
 </div>
 
-<script src="/workspace/app.js" defer></script>
+<script type="module" src="/workspace/js/main.js"></script>
 </body>
 </html>

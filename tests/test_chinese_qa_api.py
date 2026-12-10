@@ -23,6 +23,7 @@ from paper_rag.data.library_snapshot import backup_library, restore_library
 from paper_rag.data.paper_library import PaperLibrary
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
+from paper_rag.retrieval.config import RetrievalConfig
 from paper_rag.schemas import PageRegion
 
 ENGLISH_QUERY = "How many participants were in each study?"
@@ -44,6 +45,26 @@ class FixtureTokenizer:
             "input_ids": [101, *ids, 102] if add_special_tokens else ids,
             "offset_mapping": offsets,
         }
+
+
+@pytest.fixture(autouse=True)
+def _isolate_retrieval_config(monkeypatch):
+    for env_var in (
+        "EMBEDDING_MODEL",
+        "EMBEDDING_QUERY_PREFIX",
+        "EMBEDDING_MAX_SEQ_LENGTH",
+        "RERANKER_ENABLED",
+        "RERANKER_MODEL",
+        "RERANKER_TOP_N",
+        "RERANKER_BATCH_SIZE",
+        "RERANKER_DEVICE",
+        "RERANKER_ALLOW_FALLBACK",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+    isolated = RetrievalConfig(_env_file=None)
+    monkeypatch.setattr("paper_rag.retrieval.config.RetrievalConfig", lambda: isolated)
+    if hasattr(api, "RetrievalConfig"):
+        monkeypatch.setattr(api, "RetrievalConfig", lambda: isolated)
 
 
 @pytest.fixture

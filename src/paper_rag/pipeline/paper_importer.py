@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from paper_rag.data.paper_library import PaperLibrary, PaperRecord
 from paper_rag.data.pdf_parser import PaperPDFError, parse_paper_pdf
+from paper_rag.retrieval.config import resolve_embed_model_name
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 
 
@@ -18,6 +19,7 @@ def import_paper_pdf(
     max_pages: int | None = None,
     expected_paper_id: str | None = None,
     rebuild: bool = False,
+    expected_model_name: str | None = None,
 ) -> tuple[PaperRecord, bool]:
     """Import a PDF and report whether a completed index was reused."""
     if batch_size <= 0:
@@ -40,11 +42,15 @@ def import_paper_pdf(
     )
 
     if not rebuild:
+        active_model = resolve_embed_model_name(expected_model_name)
         previous_dir = (
             Path(registered.index_dir) if registered is not None else index_dir
         )
         for candidate in dict.fromkeys((previous_dir, index_dir)):
             if candidate.is_dir():
+                compat = WindowedIndexStore(candidate).check_compatibility(active_model)
+                if not compat.compatible:
+                    continue
                 try:
                     return library.register_indexed_paper(
                         paper, pdf_path, candidate

@@ -7,10 +7,8 @@ from tqdm import tqdm
 from paper_rag.pipeline.windowed_index_builder import (
     build_windowed_index,
 )
-from paper_rag.retrieval.embedder import (
-    DEFAULT_MODEL_NAME,
-    TextEmbedder,
-)
+from paper_rag.retrieval.config import resolve_embed_model_name
+from paper_rag.retrieval.embedder import TextEmbedder
 from paper_rag.retrieval.windowed_index_store import WindowedIndexStore
 from paper_rag.schemas import PaperDocument
 
@@ -99,6 +97,19 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "--model-name",
+        default=None,
+        help="Embedding model name (defaults to active RetrievalConfig / EMBEDDING_MODEL).",
+    )
+
+    parser.add_argument(
+        "--max-seq-length",
+        type=int,
+        default=None,
+        help="Optional override for embedder max_seq_length.",
+    )
+
+    parser.add_argument(
         "--limit",
         type=int,
         default=None,
@@ -122,6 +133,11 @@ def main() -> None:
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit must be positive.")
 
+    if args.max_seq_length is not None and args.max_seq_length <= 0:
+        parser.error("--max-seq-length must be positive.")
+
+    model_name = resolve_embed_model_name(args.model_name)
+
     if args.index_dir.exists():
         raise FileExistsError(f"Refusing to overwrite existing index: {args.index_dir}")
 
@@ -133,6 +149,9 @@ def main() -> None:
     print("Embedding window overlap:", args.overlap_tokens)
     print("Batch size:", args.batch_size)
     print("Device:", args.device)
+    print("Embedding model:", model_name)
+    if args.max_seq_length is not None:
+        print("Max sequence length override:", args.max_seq_length)
 
     # Load normalized papers.
     papers = load_papers_jsonl(
@@ -146,8 +165,9 @@ def main() -> None:
     print("\n========== Loading Embedding Model ==========")
 
     embedder = TextEmbedder(
-        model_name=DEFAULT_MODEL_NAME,
+        model_name=model_name,
         device=args.device,
+        max_seq_length=args.max_seq_length,
     )
 
     print("Model:", embedder.model_name)

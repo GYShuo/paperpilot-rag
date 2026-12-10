@@ -1,5 +1,6 @@
 import json
 import os
+from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import TypeVar
@@ -8,9 +9,40 @@ import numpy as np
 from pydantic import BaseModel
 from tqdm import tqdm
 
+from paper_rag.retrieval.config import canonical_embed_model_name
 from paper_rag.schemas import EmbeddingWindow, SentenceTokenChunk
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+class IndexModelMismatchError(ValueError):
+    """Raised when a saved index does not match the active embedding model."""
+
+    def __init__(
+        self,
+        message: str = "Embedding model does not match saved index.",
+        *,
+        index_model: str | None = None,
+        expected_model: str = "",
+        index_dimension: int | None = None,
+        expected_dimension: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.index_model = index_model
+        self.expected_model = expected_model
+        self.index_dimension = index_dimension
+        self.expected_dimension = expected_dimension
+
+
+@dataclass(frozen=True)
+class IndexCompatibility:
+    """Lightweight compatibility check result for a persisted windowed index."""
+
+    compatible: bool
+    needs_reindex: bool
+    index_model: str | None
+    expected_model: str
+    reason: str | None = None
 
 
 class WindowedIndexStore:
@@ -38,6 +70,95 @@ class WindowedIndexStore:
                 self.windows_path,
                 self.manifest_path,
             )
+        )
+
+    def read_manifest(self) -> dict | None:
+        """Read manifest.json without loading embeddings or JSONL records."""
+        if not self.manifest_path.is_file():
+            return None
+        try:
+            with self.manifest_path.open("r", encoding="utf-8") as file:
+                manifest = json.load(file)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        return manifest if isinstance(manifest, dict) else None
+
+    def check_compatibility(
+        self,
+        expected_model_name: str,
+        *,
+        expected_max_seq_length: int | None = None,
+    ) -> IndexCompatibility:
+        """Check whether the saved index matches the expected embedding configuration."""
+        if not self.exists():
+            return IndexCompatibility(
+                compatible=False,
+                needs_reindex=False,
+                index_model=None,
+                expected_model=expected_model_name,
+                reason="missing",
+            )
+
+        manifest = self.read_manifest()
+        if manifest is None:
+            return IndexCompatibility(
+                compatible=False,
+                needs_reindex=True,
+                index_model=None,
+                expected_model=expected_model_name,
+                reason="invalid_manifest",
+            )
+
+        raw_model = manifest.get("model_name") or manifest.get("embedding_model")
+        index_model = (
+            raw_model.strip()
+            if isinstance(raw_model, str) and raw_model.strip()
+            else None
+        )
+
+        if (
+            manifest.get("schema_version") != self.SCHEMA_VERSION
+            or manifest.get("index_type") != self.INDEX_TYPE
+        ):
+            return IndexCompatibility(
+                compatible=False,
+                needs_reindex=True,
+                index_model=index_model,
+                expected_model=expected_model_name,
+                reason="incompatible_schema",
+            )
+
+        if (
+            index_model is None
+            or canonical_embed_model_name(index_model)
+            != canonical_embed_model_name(expected_model_name)
+        ):
+            return IndexCompatibility(
+                compatible=False,
+                needs_reindex=True,
+                index_model=index_model,
+                expected_model=expected_model_name,
+                reason="model_mismatch",
+            )
+
+        if (
+            expected_max_seq_length is not None
+            and manifest.get("max_sequence_length") != expected_max_seq_length
+        ):
+            return IndexCompatibility(
+                compatible=False,
+                needs_reindex=True,
+                index_model=index_model,
+                expected_model=expected_model_name,
+                reason="max_seq_length_mismatch",
+            )
+
+        return IndexCompatibility(
+            compatible=True,
+            needs_reindex=False,
+            index_model=index_model,
+            expected_model=expected_model_name,
+            reason=None,
         )
 
     @staticmethod
@@ -402,11 +523,26 @@ class WindowedIndexStore:
         if manifest.get("index_type") != self.INDEX_TYPE:
             raise ValueError("Index type does not match WindowedIndexStore.")
 
-        if (
-            expected_model_name is not None
-            and manifest.get("model_name") != expected_model_name
-        ):
-            raise ValueError("Embedding model does not match saved index.")
+        if expected_model_name is not None:
+            saved_model = manifest.get("model_name") or manifest.get("embedding_model")
+            saved_model_str = (
+                saved_model.strip()
+                if isinstance(saved_model, str) and saved_model.strip()
+                else None
+            )
+            if (
+                saved_model_str is None
+                or canonical_embed_model_name(saved_model_str)
+                != canonical_embed_model_name(expected_model_name)
+            ):
+                raw_dim = manifest.get("embedding_dimension")
+                index_dim = raw_dim if isinstance(raw_dim, int) else None
+                raise IndexModelMismatchError(
+                    "Embedding model does not match saved index.",
+                    index_model=saved_model_str,
+                    expected_model=expected_model_name,
+                    index_dimension=index_dim,
+                )
 
         max_sequence_length = manifest.get("max_sequence_length")
         overlap_tokens = manifest.get("overlap_tokens")

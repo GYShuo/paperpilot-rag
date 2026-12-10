@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from paper_rag.retrieval.hybrid_retriever import HybridRetrievalResult, RankedChunkLike
+from paper_rag.retrieval.hybrid_retriever import RankedChunkLike
 from paper_rag.schemas import SentenceTokenChunk
 
 COMPARISON_CONTEXT_TOKENS = 3840
@@ -92,7 +92,7 @@ def prioritize_lexical_match(
 ) -> tuple[RankedChunkLike, ...]:
     """Reserve the second position for the strongest BM25 match in a Hybrid ranking."""
     for index, hit in enumerate(ranked[2:], start=2):
-        if isinstance(hit, HybridRetrievalResult) and hit.bm25_rank == 1:
+        if getattr(hit, "bm25_rank", None) == 1:
             promoted = (hit, *ranked[1:index])
             adjusted = tuple(
                 replace(item, rank=rank) for rank, item in enumerate(promoted, start=2)

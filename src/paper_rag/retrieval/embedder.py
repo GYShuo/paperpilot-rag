@@ -4,9 +4,64 @@ from threading import RLock
 
 import numpy as np
 
+from paper_rag.retrieval.config import (
+    DEFAULT_MODEL_NAME,
+    RetrievalConfig,
+    canonical_embed_model_name,
+    resolve_embed_model_name,
+)
 from paper_rag.schemas import EmbeddingWindow
 
-DEFAULT_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+__all__ = [
+    "DEFAULT_MODEL_NAME",
+    "DEFAULT_QUERY_PREFIXES",
+    "TextEmbedder",
+    "default_query_prefix",
+    "resolve_embed_device",
+]
+
+_BGE_ENGLISH_QUERY_PREFIX = (
+    "Represent this sentence for searching relevant passages: "
+)
+_ARCTIC_QUERY_PREFIX = (
+    "Represent this sentence for searching relevant passages: "
+)
+_E5_QUERY_PREFIX = "query: "
+
+DEFAULT_QUERY_PREFIXES: dict[str, str] = {
+    "BAAI/bge-small-en-v1.5": _BGE_ENGLISH_QUERY_PREFIX,
+    "BAAI/bge-base-en-v1.5": _BGE_ENGLISH_QUERY_PREFIX,
+    "BAAI/bge-large-en-v1.5": _BGE_ENGLISH_QUERY_PREFIX,
+    "Snowflake/snowflake-arctic-embed-m-v1.5": _ARCTIC_QUERY_PREFIX,
+    "Snowflake/snowflake-arctic-embed-m-v2.0": _ARCTIC_QUERY_PREFIX,
+    "Snowflake/snowflake-arctic-embed-l-v2.0": _ARCTIC_QUERY_PREFIX,
+    "intfloat/e5-small-v2": _E5_QUERY_PREFIX,
+    "intfloat/e5-base-v2": _E5_QUERY_PREFIX,
+    "intfloat/e5-large-v2": _E5_QUERY_PREFIX,
+}
+
+_LOWER_QUERY_PREFIXES: dict[str, str] = {
+    name.lower(): prefix for name, prefix in DEFAULT_QUERY_PREFIXES.items()
+}
+
+
+def default_query_prefix(model_name: str) -> str:
+    """Return the default query instruction prefix for known English embedding families."""
+    canonical = canonical_embed_model_name(model_name)
+    lowered = canonical.lower()
+    if lowered in _LOWER_QUERY_PREFIXES:
+        return _LOWER_QUERY_PREFIXES[lowered]
+
+    short = lowered.rsplit("/", 1)[-1]
+    if (lowered.startswith("baai/bge-") or short.startswith("bge-")) and "-en" in short:
+        return _BGE_ENGLISH_QUERY_PREFIX
+    if lowered.startswith("snowflake/snowflake-arctic-embed-") or short.startswith(
+        "snowflake-arctic-embed-"
+    ):
+        return _ARCTIC_QUERY_PREFIX
+    if lowered.startswith("intfloat/e5-") or short.startswith("e5-"):
+        return _E5_QUERY_PREFIX
+    return ""
 
 
 def resolve_embed_device(device: str | None = None) -> str:
@@ -41,18 +96,55 @@ class TextEmbedder:
 
     def __init__(
         self,
-        model_name: str = DEFAULT_MODEL_NAME,
+        model_name: str | None = None,
         device: str | None = None,
+        *,
+        query_prefix: str | None = None,
+        max_seq_length: int | None = None,
     ):
         from sentence_transformers import SentenceTransformer
 
-        self.model_name = model_name
+        if model_name is not None:
+            if not isinstance(model_name, str):
+                raise TypeError("Model name must be a string.")
+            if not model_name.strip():
+                raise ValueError("Model name cannot be empty.")
+
+        resolved_model = resolve_embed_model_name(model_name)
+        uses_configured_model = (
+            model_name is None
+            or canonical_embed_model_name(resolved_model)
+            == canonical_embed_model_name(resolve_embed_model_name())
+        )
+        config = RetrievalConfig() if uses_configured_model else None
+
+        self.model_name = resolved_model
         self.device = resolve_embed_device(device)
         self._query_lock = RLock()
         self.model = SentenceTransformer(
-            model_name,
+            resolved_model,
             device=self.device,
         )
+
+        effective_max_seq_length = (
+            max_seq_length
+            if max_seq_length is not None
+            else (config.embedding_max_seq_length if config is not None else None)
+        )
+        if effective_max_seq_length is not None:
+            if (
+                isinstance(effective_max_seq_length, bool)
+                or int(effective_max_seq_length) <= 0
+            ):
+                raise ValueError("max_seq_length must be positive.")
+            self.model.max_seq_length = int(effective_max_seq_length)
+
+        if query_prefix is not None:
+            self.query_prefix = query_prefix
+        elif config is not None and config.embedding_query_prefix is not None:
+            self.query_prefix = config.embedding_query_prefix
+        else:
+            self.query_prefix = default_query_prefix(resolved_model)
 
         self.dimension = self.model.get_embedding_dimension()
 
@@ -219,10 +311,13 @@ class TextEmbedder:
         if not query.strip():
             raise ValueError("Query cannot be empty.")
 
+        prefix = getattr(self, "query_prefix", "")
+        encoded_query = f"{prefix}{query}" if prefix else query
+
         lock = getattr(self, "_query_lock", None) or nullcontext()
         with lock:
             embedding = self.model.encode(
-                query,
+                encoded_query,
                 convert_to_numpy=True,
                 normalize_embeddings=True,
             )
