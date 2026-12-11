@@ -60,7 +60,7 @@ export function parseSseFrame(rawFrame) {
   return { event: eventName, data: dataLines.join("\n") };
 }
 
-export async function consumeAskStream(response, onStage) {
+export async function consumeAskStream(response, onStage, onDelta = null) {
   let terminalResult = null;
 
   const processFrame = (rawFrame) => {
@@ -73,7 +73,9 @@ export async function consumeAskStream(response, onStage) {
       payload = null;
     }
     if (parsed.event === "stage" && payload?.stage) {
-      onStage(payload.stage);
+      onStage?.(payload.stage);
+    } else if (parsed.event === "delta" && payload) {
+      onDelta?.(payload);
     } else if (parsed.event === "result" && payload) {
       terminalResult = payload;
     } else if (parsed.event === "error") {

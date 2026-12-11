@@ -1,0 +1,16 @@
+services:
+  paperpilot:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PAPERPILOT_DATA_DIR: /app/storage/metadata
+    volumes:
+      - ./storage:/app/storage
+      - ./data/indexes/library:/app/data/indexes/library
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

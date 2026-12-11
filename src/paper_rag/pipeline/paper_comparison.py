@@ -4,6 +4,9 @@ from dataclasses import replace
 from functools import cache
 from heapq import merge
 from itertools import islice
+from threading import Event
+from time import perf_counter
+from typing import Any
 
 from paper_rag.generation.answer_parser import (
     AnswerValidationError,
@@ -18,7 +21,7 @@ from paper_rag.generation.comparison_arithmetic import (
     parse_arithmetic,
     requested_arithmetic,
 )
-from paper_rag.generation.context_packer import ContextBudget
+from paper_rag.generation.context_packer import ContextBudget, PackedContext
 from paper_rag.generation.llm_client import LLMClient
 from paper_rag.generation.prompt_builder import (
     PreparedPrompt,
@@ -54,6 +57,9 @@ def compare_papers(
     *,
     cited_claims: bool = False,
     on_stage: Callable[[str], None] | None = None,
+    on_delta: Callable[[str, bool], None] | None = None,
+    on_trace: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: Event | None = None,
     reranker: CrossEncoderReranker | None = None,
     rerank_top_n: int = 25,
     reranker_allow_fallback: bool = False,
@@ -91,6 +97,7 @@ def compare_papers(
     search_question = comparison_search_question(question, list(paper_titles.values()))
     if contains_han(search_question):
         emit_stage("翻译查询")
+    retrieval_start = perf_counter()
     query = english_retrieval_query(search_question, llm_client, comparison=True)
     emit_stage(f"检索 {len(paper_titles)} 篇论文")
     paper_retriever = PaperRetriever(
@@ -107,12 +114,47 @@ def compare_papers(
         paper_retriever.retrieve(paper_id, query, include_subtables=include_subtables)
         for paper_id in paper_titles
     ]
+    retrieval_seconds = perf_counter() - retrieval_start
     # Give every paper's best Hybrid matches a turn before taking deeper results.
     ranked = merge(*paper_rankings, key=lambda hit: hit.rank)
     candidates = [
         replace(hit, rank=rank)
         for rank, hit in enumerate(islice(ranked, top_k), start=1)
     ]
+
+    def _emit_trace(
+        active_packed,
+        active_gen,
+        gen_seconds: float,
+        *,
+        active_query: str = query,
+        active_candidates: Sequence[RankedChunkLike] = candidates,
+    ) -> None:
+        if on_trace is None:
+            return
+        on_trace(
+            {
+                "mode": "comparison",
+                "translated_query": active_query,
+                "candidates": list(active_candidates),
+                "packed_context": active_packed,
+                "prompt_tokens": getattr(active_gen, "prompt_tokens", None),
+                "completion_tokens": getattr(active_gen, "completion_tokens", None),
+                "total_tokens": getattr(active_gen, "total_tokens", None),
+                "retrieval_seconds": retrieval_seconds,
+                "generation_seconds": gen_seconds,
+            }
+        )
+
+    def _call_generate(messages):
+        gen_kwargs: dict[str, Any] = {}
+        if on_delta is not None:
+            gen_kwargs["on_delta"] = lambda delta: on_delta(delta, False)
+        if cancel_event is not None:
+            gen_kwargs["cancel_event"] = cancel_event
+        t0 = perf_counter()
+        result = llm_client.generate_json(messages, **gen_kwargs)
+        return result, perf_counter() - t0
 
     def prepare_comparison(
         ranked_results: Sequence[RankedChunkLike],
@@ -138,6 +180,7 @@ def compare_papers(
         paper_id for paper_id in paper_titles if paper_id not in covered_papers
     )
     if missing:
+        _emit_trace(packed, None, 0.0)
         return ValidatedAnswer(
             answer="unanswerable",
             answerable=False,
@@ -151,12 +194,14 @@ def compare_papers(
         } == required_papers
 
     emit_stage("生成回答")
-    generation = llm_client.generate_json(prepared.messages)
+    generation, generation_seconds = _call_generate(prepared.messages)
     if operations:
         emit_stage("核对原文引文与数值")
-        return parse_arithmetic(
+        parsed_arith = parse_arithmetic(
             generation.data, packed, tuple(paper_titles), operations, question
         )
+        _emit_trace(packed, generation, generation_seconds)
+        return parsed_arith
     parse = parse_claims if cited_claims else parse_answer
     local_claims = cited_claims and llm_client.config.api_mode == "mlx"
     recheck_per_paper = (
@@ -164,6 +209,8 @@ def compare_papers(
     )
 
     def recheck() -> ValidatedAnswer:
+        if on_delta is not None:
+            on_delta("", True)
         single_question = (
             _PAPER_SCOPE.sub("", search_question).strip() or search_question
         )
@@ -171,32 +218,52 @@ def compare_papers(
             emit_stage("翻译查询")
         single_query = english_retrieval_query(single_question, llm_client)
         pipeline = RAGPipeline(paper_retriever, llm_client, count_tokens)
-        parts = (
-            (
-                f"{title} · ",
-                pipeline.answer(
-                    paper_id,
-                    single_question,
-                    retrieval_question=single_query,
-                    cited_claims=True,
-                    on_stage=on_stage,
-                ).answer,
+        sub_results = []
+        parts = []
+        for idx, (paper_id, title) in enumerate(paper_titles.items()):
+            if idx > 0 and on_delta is not None:
+                on_delta("\n", False)
+            sub_res = pipeline.answer(
+                paper_id,
+                single_question,
+                retrieval_question=single_query,
+                cited_claims=True,
+                on_stage=on_stage,
+                on_delta=on_delta,
+                cancel_event=cancel_event,
             )
-            for paper_id, title in paper_titles.items()
-        )
-        return combine_cited_answers(parts)
+            sub_results.append(sub_res)
+            parts.append((f"{title} · ", sub_res.answer))
+        combined_ans = combine_cited_answers(parts)
+        if on_trace is not None:
+            _emit_trace(
+                packed,
+                generation,
+                sum(r.generation_seconds for r in sub_results),
+                active_query=single_query,
+            )
+        return combined_ans
 
-    def recheck_merged_claims(result: ValidatedAnswer) -> ValidatedAnswer:
+    def recheck_merged_claims(
+        result: ValidatedAnswer,
+        active_packed: PackedContext,
+        active_gen,
+        active_gen_seconds: float,
+    ) -> ValidatedAnswer:
         if not (
             recheck_per_paper and result.answerable and numeric_values(result.answer)
         ):
+            _emit_trace(active_packed, active_gen, active_gen_seconds)
             return result
         single_paper_claims = set()
         for claim in result.claims:
             sources = {excerpt.evidence.chunk.paper_id for excerpt in claim.citations}
             if len(sources) == 1:
                 single_paper_claims.update(sources)
-        return result if single_paper_claims == required_papers else recheck()
+        if single_paper_claims == required_papers:
+            _emit_trace(active_packed, active_gen, active_gen_seconds)
+            return result
+        return recheck()
 
     try:
         emit_stage("核对原文引文与数值")
@@ -204,6 +271,8 @@ def compare_papers(
     except NumericEvidenceError:
         if not local_claims:
             raise
+        if on_delta is not None:
+            on_delta("", True)
         numeric_budget = replace(
             budget,
             target_context_tokens=max(budget.target_context_tokens, 6144),
@@ -213,7 +282,7 @@ def compare_papers(
             candidates, numeric_budget, prioritize_numeric_evidence=True
         )
         emit_stage("生成回答")
-        generation = llm_client.generate_json(retry.messages)
+        generation, generation_seconds = _call_generate(retry.messages)
         try:
             emit_stage("核对原文引文与数值")
             answer = parse(generation.data, retry.packed_context)
@@ -227,10 +296,12 @@ def compare_papers(
             raise AnswerValidationError(
                 "A comparison must cite each selected paper."
             ) from None
-        return recheck_merged_claims(answer)
+        return recheck_merged_claims(
+            answer, retry.packed_context, generation, generation_seconds
+        )
 
     if not answer.answerable or covers_all_papers(answer):
-        return recheck_merged_claims(answer)
+        return recheck_merged_claims(answer, packed, generation, generation_seconds)
 
     # A small local model can omit a paper when the prompt has many passages.
     # Retry with the highest-ranked passages, then ask for exact quotes if needed.
@@ -248,8 +319,10 @@ def compare_papers(
                 and {block.chunk.paper_id for block in focused.selected}
                 == required_papers
             ):
+                if on_delta is not None:
+                    on_delta("", True)
                 emit_stage("生成回答")
-                generation = llm_client.generate_json(focused_prompt.messages)
+                generation, generation_seconds = _call_generate(focused_prompt.messages)
                 try:
                     emit_stage("核对原文引文与数值")
                     revised = parse(generation.data, focused)
@@ -258,7 +331,9 @@ def compare_papers(
                         return recheck()
                     raise
                 if covers_all_papers(revised):
-                    return recheck_merged_claims(revised)
+                    return recheck_merged_claims(
+                        revised, focused, generation, generation_seconds
+                    )
 
     if recheck_per_paper and numeric_values(answer.answer):
         return recheck()

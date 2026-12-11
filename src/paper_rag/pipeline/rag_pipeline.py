@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from threading import Event
 from time import perf_counter
 from typing import Any
 
@@ -89,6 +90,8 @@ class RAGResult:
     retrieval_seconds: float
     preparation_seconds: float
     total_seconds: float
+    retrieval_query: str = ""
+    generation_seconds: float = 0.0
 
     @property
     def prompt_estimate_minus_actual(self) -> int | None:
@@ -159,6 +162,8 @@ class RAGPipeline:
         ]
         | None = None,
         on_stage: Callable[[str], None] | None = None,
+        on_delta: Callable[[str, bool], None] | None = None,
+        cancel_event: Event | None = None,
         use_reranker: bool | None = None,
         reranker: CrossEncoderReranker | None = None,
         rerank_top_n: int | None = None,
@@ -231,9 +236,17 @@ class RAGPipeline:
         preparation_seconds = perf_counter() - preparation_start
 
         emit_stage("生成回答")
+        gen_start = perf_counter()
+        gen_kwargs: dict[str, Any] = {}
+        if on_delta is not None:
+            gen_kwargs["on_delta"] = lambda delta: on_delta(delta, False)
+        if cancel_event is not None:
+            gen_kwargs["cancel_event"] = cancel_event
         generation = self.llm_client.generate_json(
             prepared.messages,
+            **gen_kwargs,
         )
+        generation_seconds = perf_counter() - gen_start
 
         emit_stage("核对原文引文与数值")
         parse = parse_claims if cited_claims else parse_answer
@@ -262,4 +275,6 @@ class RAGPipeline:
             retrieval_seconds=retrieval_seconds,
             preparation_seconds=preparation_seconds,
             total_seconds=perf_counter() - start_time,
+            retrieval_query=query,
+            generation_seconds=generation_seconds,
         )

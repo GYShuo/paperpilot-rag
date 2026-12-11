@@ -26,6 +26,7 @@ from paper_rag.api.schemas import (
     QA_ERROR_HEADER,
     AskRequest,
     AskResponse,
+    AskTraceResponse,
     BookmarkResponse,
     CitationResponse,
     ClaimCitationResponse,
@@ -35,6 +36,9 @@ from paper_rag.api.schemas import (
     ReadingHistoryEntry,
     ReadingHistoryPage,
     TopicReference,
+    TraceCandidateResponse,
+    TraceTimingsResponse,
+    TraceTokenUsageResponse,
 )
 from paper_rag.data.paper_library import PaperRecord
 from paper_rag.generation.answer_parser import (
@@ -45,7 +49,7 @@ from paper_rag.generation.comparison_arithmetic import requested_arithmetic
 from paper_rag.generation.config import LLMConfig
 from paper_rag.generation.context_packer import ContextBudget
 from paper_rag.generation.follow_up import resolve_follow_up
-from paper_rag.generation.llm_client import LLMGenerationError
+from paper_rag.generation.llm_client import LLMGenerationError, LLMStreamCancelled
 from paper_rag.generation.prompt_builder import numbered_table_references
 from paper_rag.generation.token_counter import PromptTokenCounter
 from paper_rag.pipeline.paper_comparison import compare_papers
@@ -53,6 +57,7 @@ from paper_rag.pipeline.question_scope import exact_title_focus
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
 from paper_rag.pipeline.study_scope import answer_study_scope
 from paper_rag.pipeline.table_arithmetic import answer_table_arithmetic
+from paper_rag.retrieval.config import resolve_embed_model_name
 from paper_rag.retrieval.library_retriever import load_library_retriever
 from paper_rag.retrieval.reranker import RerankerUnavailableError
 from paper_rag.retrieval.windowed_index_store import (
@@ -230,6 +235,140 @@ def prepare_ask(runtime: AppRuntime, payload: AskRequest) -> _PreparedAsk:
     )
 
 
+def _build_ask_trace(
+    trace_payload: dict[str, object] | None,
+    *,
+    answer,
+    titles: dict[str, str],
+    embedding_model: str | None,
+    reranker_enabled: bool,
+    reranker_model: str | None,
+    reranker_top_n: int | None,
+    index_seconds: float,
+    total_seconds: float,
+    fallback_generation_seconds: float,
+) -> AskTraceResponse:
+    cited_by_chunk: dict[str, str] = {}
+    for citation in answer.citations:
+        cited_by_chunk.setdefault(citation.chunk.chunk_id, citation.evidence_id)
+
+    if trace_payload is None:
+        # Table arithmetic deterministic fast-path
+        table_candidates: list[TraceCandidateResponse] = []
+        for idx, citation in enumerate(answer.citations, start=1):
+            chunk = citation.chunk
+            preview = " ".join(chunk.text.split())[:160]
+            table_candidates.append(
+                TraceCandidateResponse(
+                    evidence_id=citation.evidence_id,
+                    paper_id=chunk.paper_id,
+                    paper_title=titles.get(chunk.paper_id, ""),
+                    page_number=chunk.section_index + 1,
+                    kind=chunk.kind,
+                    ocr=chunk.ocr,
+                    final_rank=idx,
+                    score=1.0,
+                    packed=True,
+                    cited=True,
+                    preview=preview,
+                )
+            )
+        return AskTraceResponse(
+            mode="table_arithmetic",
+            translated_query=None,
+            embedding_model=embedding_model,
+            reranker_enabled=False,
+            reranker_model=None,
+            reranker_top_n=None,
+            candidate_count=len(table_candidates),
+            packed_count=len(table_candidates),
+            timings=TraceTimingsResponse(
+                index_ms=round(index_seconds * 1000, 1),
+                retrieval_ms=round(max(0.0, total_seconds - index_seconds) * 1000, 1),
+                generation_ms=0.0,
+                total_ms=round(total_seconds * 1000, 1),
+            ),
+            tokens=TraceTokenUsageResponse(
+                context_tokens=0,
+                context_budget=0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+            ),
+            candidates=table_candidates,
+        )
+
+    packed_context = trace_payload.get("packed_context")
+    packed_ids = (
+        {block.chunk.chunk_id for block in packed_context.selected}
+        if packed_context is not None
+        else set()
+    )
+    raw_candidates = list(trace_payload.get("candidates") or ())
+
+    candidate_rows: list[TraceCandidateResponse] = []
+    included_chunk_ids: set[str] = set()
+    for index, hit in enumerate(raw_candidates):
+        chunk = hit.chunk
+        chunk_id = chunk.chunk_id
+        cited = chunk_id in cited_by_chunk
+        if index >= 10 and not cited:
+            continue
+        included_chunk_ids.add(chunk_id)
+        candidate_rows.append(
+            TraceCandidateResponse(
+                evidence_id=cited_by_chunk.get(chunk_id),
+                paper_id=chunk.paper_id,
+                paper_title=titles.get(chunk.paper_id, ""),
+                page_number=chunk.section_index + 1,
+                kind=chunk.kind,
+                ocr=chunk.ocr,
+                final_rank=int(hit.rank),
+                score=round(float(hit.score), 4),
+                dense_rank=getattr(hit, "dense_rank", None),
+                bm25_rank=getattr(hit, "bm25_rank", None),
+                initial_rank=getattr(hit, "initial_rank", None),
+                rerank_score=(
+                    round(float(hit.rerank_score), 4)
+                    if getattr(hit, "rerank_score", None) is not None
+                    else None
+                ),
+                packed=chunk_id in packed_ids,
+                cited=cited,
+                preview=" ".join(chunk.text.split())[:160],
+            )
+        )
+
+    retrieval_sec = float(trace_payload.get("retrieval_seconds") or 0.0)
+    generation_sec = float(
+        trace_payload.get("generation_seconds") or fallback_generation_seconds or 0.0
+    )
+    return AskTraceResponse(
+        mode=trace_payload.get("mode", "single"),
+        translated_query=(trace_payload.get("translated_query") or None),
+        embedding_model=embedding_model,
+        reranker_enabled=reranker_enabled,
+        reranker_model=reranker_model if reranker_enabled else None,
+        reranker_top_n=reranker_top_n if reranker_enabled else None,
+        candidate_count=len(raw_candidates),
+        packed_count=len(packed_ids),
+        timings=TraceTimingsResponse(
+            index_ms=round(index_seconds * 1000, 1),
+            retrieval_ms=round(retrieval_sec * 1000, 1),
+            generation_ms=round(generation_sec * 1000, 1),
+            total_ms=round(total_seconds * 1000, 1),
+        ),
+        tokens=TraceTokenUsageResponse(
+            context_tokens=int(getattr(packed_context, "token_count", 0) or 0),
+            context_budget=int(getattr(packed_context, "budget", 0) or 0),
+            prompt_tokens=trace_payload.get("prompt_tokens"),
+            completion_tokens=trace_payload.get("completion_tokens"),
+            total_tokens=trace_payload.get("total_tokens"),
+        ),
+        candidates=candidate_rows,
+    )
+
+
 def execute_ask(
     runtime: AppRuntime,
     payload: AskRequest,
@@ -237,6 +376,7 @@ def execute_ask(
     request: Request,
     *,
     on_stage=None,
+    on_delta=None,
     cancel_event: Event | None = None,
 ) -> tuple[AskResponse, dict[str, float]]:
     started = perf_counter()
@@ -326,11 +466,19 @@ def execute_ask(
             ) from exc
         index_seconds = perf_counter() - index_start
 
+        retrieval_cfg = runtime.get_retrieval_config()
+        active_embed_model = resolve_embed_model_name(retrieval_cfg.embedding_model)
+        reranker_enabled = False
+        reranker_model: str | None = retrieval_cfg.reranker_model
+        rerank_top_n: int | None = None
+        trace_payload: dict[str, object] | None = None
+
         if answer is None:
             check_cancelled()
             reranker, rerank_top_n, reranker_allow_fallback = (
                 runtime.get_reranker_settings()
             )
+            reranker_enabled = reranker is not None
             rerank_kwargs: dict[str, object] = {}
             if reranker is not None:
                 rerank_kwargs["reranker"] = reranker
@@ -345,20 +493,50 @@ def execute_ask(
                 budget=budget,
                 **rerank_kwargs,
             )
+
+            def _capture_trace(data: dict[str, object]) -> None:
+                nonlocal trace_payload
+                trace_payload = data
+
             answer = answer_study_scope(
-                pipeline, paper_ids[0], question, on_stage=on_stage
+                pipeline,
+                paper_ids[0],
+                question,
+                on_stage=on_stage,
+                on_delta=on_delta,
+                on_trace=_capture_trace,
+                cancel_event=cancel_event,
             )
             if answer is None:
                 check_cancelled()
-                answer = pipeline.answer(
+                rag_result = pipeline.answer(
                     paper_id=paper_ids[0],
                     question=question,
                     retrieval_question=retrieval_question,
                     cited_claims=True,
                     on_stage=on_stage,
-                ).answer
+                    on_delta=on_delta,
+                    cancel_event=cancel_event,
+                )
+                answer = rag_result.answer
+                trace_payload = {
+                    "mode": "single",
+                    "translated_query": rag_result.retrieval_query,
+                    "candidates": list(rag_result.ranked_results),
+                    "packed_context": rag_result.prepared_prompt.packed_context,
+                    "prompt_tokens": rag_result.generation.prompt_tokens,
+                    "completion_tokens": rag_result.generation.completion_tokens,
+                    "total_tokens": rag_result.generation.total_tokens,
+                    "retrieval_seconds": rag_result.retrieval_seconds,
+                    "generation_seconds": rag_result.generation_seconds,
+                }
         elif answer is None:
             check_cancelled()
+
+            def _capture_cmp_trace(data: dict[str, object]) -> None:
+                nonlocal trace_payload
+                trace_payload = data
+
             answer = compare_papers(
                 question=question,
                 retriever=library_retriever,
@@ -369,10 +547,13 @@ def execute_ask(
                 top_k=max(12, len(paper_ids)),
                 cited_claims=True,
                 on_stage=on_stage,
+                on_delta=on_delta,
+                on_trace=_capture_cmp_trace,
+                cancel_event=cancel_event,
                 **rerank_kwargs,
             )
-    except _RequestCancelled:
-        raise
+    except (_RequestCancelled, LLMStreamCancelled) as exc:
+        raise _RequestCancelled() from exc
     except RerankerUnavailableError as exc:
         raise HTTPException(
             status_code=503,
@@ -435,11 +616,24 @@ def execute_ask(
             )
         )
 
+    total_seconds = perf_counter() - started
     timings = {
         "index": index_seconds,
         "qa": qa_seconds,
-        "total": perf_counter() - started,
+        "total": total_seconds,
     }
+    trace_response = _build_ask_trace(
+        trace_payload,
+        answer=answer,
+        titles=titles,
+        embedding_model=active_embed_model,
+        reranker_enabled=reranker_enabled,
+        reranker_model=reranker_model,
+        reranker_top_n=rerank_top_n,
+        index_seconds=index_seconds,
+        total_seconds=total_seconds,
+        fallback_generation_seconds=max(0.0, qa_seconds),
+    )
     result = AskResponse(
         answerable=answer.answerable,
         answer=answer.answer,
@@ -476,6 +670,7 @@ def execute_ask(
         topic=topic_ref,
         calculations=list(answer.calculations),
         comparison_note=answer.comparison_note,
+        trace=trace_response,
     )
     check_cancelled()
     if payload.save_to_history:
@@ -556,6 +751,13 @@ async def ask_stream(
         stage_index += 1
         safe_put(("stage", {"stage": stage, "index": stage_index}))
 
+    def emit_delta(text: str, reset: bool = False) -> None:
+        if cancel_event.is_set():
+            raise _RequestCancelled()
+        if not reset and not text:
+            return
+        safe_put(("delta", {"text": text, "reset": reset}))
+
     def worker() -> None:
         try:
             result, _timings = execute_ask(
@@ -564,6 +766,7 @@ async def ask_stream(
                 prepared,
                 request,
                 on_stage=emit_stage,
+                on_delta=emit_delta,
                 cancel_event=cancel_event,
             )
             if not cancel_event.is_set():

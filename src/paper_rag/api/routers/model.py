@@ -1,3 +1,6 @@
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
+
 from fastapi import APIRouter, HTTPException, Response
 
 from paper_rag.api.dependencies import AppRuntime, RuntimeDep, model_info
@@ -7,6 +10,7 @@ from paper_rag.api.runtime_profiles import (
     summarize_profiles,
 )
 from paper_rag.api.schemas import (
+    HealthzResponse,
     ModelHealthResponse,
     ModelInfo,
     RerankerPreset,
@@ -16,6 +20,19 @@ from paper_rag.api.schemas import (
 )
 
 router = APIRouter()
+
+
+def _app_version() -> str:
+    try:
+        return package_version("paper-rag")
+    except PackageNotFoundError:
+        return "0.99"
+
+
+@router.get("/healthz")
+def get_healthz(response: Response) -> HealthzResponse:
+    response.headers["Cache-Control"] = "no-store"
+    return HealthzResponse(status="ok", version=_app_version())
 
 
 def _unconfigured_health() -> ModelHealthResponse:

@@ -97,21 +97,200 @@ export function message(speaker, text, className) {
   return { item, body };
 }
 
+export function shortTraceModel(name) {
+  return String(name || "").split(/[\\/]/).filter(Boolean).at(-1) || String(name || "");
+}
+
 export function renderStreamStage(body, stageName, seenStages) {
   if (stageName && seenStages[seenStages.length - 1] !== stageName) {
     seenStages.push(stageName);
   }
-  const container = element("div", "", "stream-stages");
-  container.setAttribute("role", "status");
+  const existingStages = body.querySelector?.(".stream-stages");
+  const container = existingStages || element("div", "", "stream-stages");
+  if (!existingStages) {
+    container.setAttribute("role", "status");
+    body.prepend(container);
+  }
+  const pills = [];
   for (const [index, name] of seenStages.entries()) {
     const isActive = index === seenStages.length - 1;
     const pill = element("span", "", `stage-pill ${isActive ? "is-active" : "is-done"}`);
     const dot = element("span", "", "stage-dot");
     dot.setAttribute("aria-hidden", "true");
     pill.append(dot, name);
-    container.append(pill);
+    pills.push(pill);
   }
-  body.replaceChildren(container);
+  container.replaceChildren(...pills);
+}
+
+export function renderStreamDelta(body, payload) {
+  const reset = Boolean(payload?.reset);
+  const deltaText = typeof payload?.text === "string" ? payload.text : "";
+  if (!reset && !deltaText) return;
+
+  let draft = body.querySelector?.(".stream-draft");
+  let textNode = draft?.querySelector?.(".stream-draft-text");
+  if (!draft || !textNode) {
+    if (!deltaText) return;
+    draft = element("div", "", "stream-draft");
+    const head = element("div", "", "stream-draft-head");
+    const badge = element("span", "实时草稿 · 待核对原文", "stream-draft-badge");
+    head.append(badge);
+    textNode = element("p", "", "stream-draft-text");
+    const contentNode = element("span", "", "stream-draft-content");
+    const cursor = element("span", "", "stream-cursor");
+    cursor.setAttribute("aria-hidden", "true");
+    textNode.append(contentNode, cursor);
+    draft.append(head, textNode);
+    body.append(draft);
+  }
+
+  const contentNode = textNode.querySelector?.(".stream-draft-content");
+  if (!contentNode) return;
+  if (reset) {
+    contentNode.textContent = "";
+  }
+  if (deltaText) {
+    contentNode.textContent = `${contentNode.textContent}${deltaText}`;
+    const thread = get("thread");
+    if (thread && thread.scrollHeight - thread.scrollTop - thread.clientHeight < 96) {
+      thread.scrollTop = thread.scrollHeight;
+    }
+  }
+}
+
+export function renderTracePanel(trace) {
+  if (!trace) return null;
+  const details = element("details", "", "rag-trace");
+  const modeLabels = {
+    single: "单篇混合检索",
+    comparison: "跨篇对比检索",
+    study_scope: "实验边界双路检索",
+    table_arithmetic: "表格算术快路径",
+  };
+  const modeLabel = modeLabels[trace.mode] || trace.mode || "混合检索";
+  const rerankLabel = trace.reranker_enabled ? " + 精排" : "";
+  const totalSec = trace.timings?.total_ms != null
+    ? `${(Number(trace.timings.total_ms) / 1000).toFixed(2)}s`
+    : "";
+  const summaryParts = [
+    "检索诊断",
+    `${modeLabel}${rerankLabel}`,
+    `装入 ${trace.packed_count ?? 0}/${trace.candidate_count ?? 0} 段`,
+    totalSec,
+  ].filter(Boolean);
+  details.append(element("summary", summaryParts.join(" · "), "rag-trace-summary"));
+
+  const panel = element("div", "", "rag-trace-body");
+  const metrics = element("div", "", "rag-trace-metrics");
+  const addMetric = (label, value, extraClass = "") => {
+    if (value === null || value === undefined || value === "") return;
+    const chip = element("span", "", `rag-trace-pill ${extraClass}`.trim());
+    chip.append(
+      element("span", label, "rag-trace-pill-key"),
+      element("span", String(value), "rag-trace-pill-val"),
+    );
+    metrics.append(chip);
+  };
+
+  if (trace.translated_query) addMetric("检索查询", trace.translated_query, "rag-trace-pill-wide");
+  if (trace.embedding_model) addMetric("向量模型", shortTraceModel(trace.embedding_model));
+  if (trace.reranker_enabled) {
+    const topN = trace.reranker_top_n ? ` (Top-${trace.reranker_top_n})` : "";
+    addMetric("精排模型", `${shortTraceModel(trace.reranker_model)}${topN}`, "is-rerank");
+  } else {
+    addMetric("精排", "未启用");
+  }
+
+  if (trace.tokens?.context_budget) {
+    addMetric("上下文", `${trace.tokens.context_tokens ?? 0} / ${trace.tokens.context_budget} tok`);
+  }
+  if (trace.tokens?.total_tokens != null) {
+    addMetric(
+      "LLM 用量",
+      `${trace.tokens.prompt_tokens ?? 0}+${trace.tokens.completion_tokens ?? 0}=${trace.tokens.total_tokens} tok`,
+    );
+  }
+  if (trace.timings) {
+    const t = trace.timings;
+    addMetric(
+      "耗时",
+      `索引 ${Math.round(t.index_ms || 0)}ms · 检索 ${Math.round(t.retrieval_ms || 0)}ms · 生成 ${Math.round(t.generation_ms || 0)}ms`,
+    );
+  }
+  panel.append(metrics);
+
+  if (trace.candidates?.length) {
+    const list = element("div", "", "rag-trace-candidates");
+    for (const candidate of trace.candidates) {
+      const row = element("div", "", "rag-trace-row");
+      const rowHead = element("div", "", "rag-trace-row-head");
+
+      rowHead.append(element("span", `#${candidate.final_rank}`, "pill-badge rag-trace-rank"));
+      if (
+        candidate.initial_rank != null
+        && candidate.initial_rank !== candidate.final_rank
+      ) {
+        const diff = candidate.initial_rank - candidate.final_rank;
+        const deltaClass = diff > 0 ? "rag-trace-delta-up" : "rag-trace-delta-down";
+        rowHead.append(
+          element("span", `${diff > 0 ? "↑" : "↓"}${Math.abs(diff)}`, `pill-badge ${deltaClass}`),
+        );
+      }
+      if (candidate.dense_rank != null) {
+        rowHead.append(element("span", `Dense #${candidate.dense_rank}`, "pill-badge"));
+      }
+      if (candidate.bm25_rank != null) {
+        rowHead.append(element("span", `BM25 #${candidate.bm25_rank}`, "pill-badge"));
+      }
+      if (candidate.rerank_score != null) {
+        rowHead.append(element("span", `精排 ${Number(candidate.rerank_score).toFixed(2)}`, "pill-badge"));
+      } else {
+        rowHead.append(element("span", `RRF ${Number(candidate.score || 0).toFixed(3)}`, "pill-badge"));
+      }
+
+      if (candidate.cited) {
+        rowHead.append(
+          element(
+            "span",
+            candidate.evidence_id ? `已引用 [${candidate.evidence_id}]` : "已引用",
+            "pill-badge pill-badge-emerald",
+          ),
+        );
+      } else if (candidate.packed) {
+        rowHead.append(element("span", "已装入上下文", "pill-badge pill-badge-accent"));
+      } else {
+        rowHead.append(element("span", "未装入", "pill-badge"));
+      }
+
+      if (candidate.paper_id && candidate.page_number) {
+        const pageLink = paperPdfLink(
+          candidate.paper_id,
+          `第 ${candidate.page_number} 页`,
+          candidate.page_number,
+          null,
+          {
+            split: true,
+            paperTitle: candidate.paper_title,
+            quote: candidate.preview,
+          },
+        );
+        pageLink.className = "pill-chip rag-trace-page-link";
+        rowHead.append(pageLink);
+      }
+
+      row.append(rowHead);
+      if (candidate.paper_title || candidate.preview) {
+        const titlePrefix = candidate.paper_title ? `${candidate.paper_title} · ` : "";
+        row.append(element("p", `${titlePrefix}${candidate.preview || ""}`, "rag-trace-preview"));
+      }
+      list.append(row);
+    }
+    panel.append(list);
+  }
+
+  details.append(panel);
+  return details;
 }
 
 export function bookmarkControl(historyId, evidenceId) {
@@ -394,6 +573,8 @@ export function addReadingActions(item, question, result, date, historyId) {
   exportButton.addEventListener("click", () => downloadReading(question, result, date));
   actions.append(exportButton, notice);
   if (result.model) item.append(element("p", describeModel(result.model), "question-papers"));
+  const tracePanel = renderTracePanel(result.trace);
+  if (tracePanel) item.append(tracePanel);
   item.append(actions);
 }
 
@@ -587,9 +768,15 @@ export function initQaListeners() {
         );
       }
 
-      const result = await consumeAskStream(response, (stageName) => {
-        renderStreamStage(body, stageName, seenStages);
-      });
+      const result = await consumeAskStream(
+        response,
+        (stageName) => {
+          renderStreamStage(body, stageName, seenStages);
+        },
+        (deltaPayload) => {
+          renderStreamDelta(body, deltaPayload);
+        },
+      );
 
       if (result.history_id) {
         liveHistoryIds.add(result.history_id);

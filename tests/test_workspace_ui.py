@@ -1027,11 +1027,56 @@ const fakeFetch = async (url, options = {}) => {
         resolved_question: null,
         calculations: [],
         comparison_note: null,
+        trace: {
+          mode: "single",
+          translated_query: "participant count and dev NOINFO",
+          embedding_model: "BAAI/bge-base-en-v1.5",
+          reranker_enabled: true,
+          reranker_model: "cross-encoder/ms-marco-MiniLM-L-6-v2",
+          reranker_top_n: 25,
+          candidate_count: 10,
+          packed_count: 4,
+          timings: {
+            index_ms: 12.0,
+            retrieval_ms: 45.0,
+            generation_ms: 320.0,
+            total_ms: 380.0,
+          },
+          tokens: {
+            context_tokens: 920,
+            context_budget: 2048,
+            prompt_tokens: 1100,
+            completion_tokens: 64,
+            total_tokens: 1164,
+          },
+          candidates: [
+            {
+              evidence_id: "E1",
+              paper_id: "p1",
+              paper_title: "Portal Reset Study",
+              page_number: 2,
+              kind: "text",
+              ocr: false,
+              final_rank: 1,
+              score: 6.42,
+              dense_rank: 2,
+              bm25_rank: 4,
+              initial_rank: 4,
+              rerank_score: 6.42,
+              packed: true,
+              cited: true,
+              preview: "The study enrolled 28 participants.",
+            },
+          ],
+        },
       };
       return sseResponse([
         'event: stage\ndata: {"stage":"翻译查询","index":1}\n\n',
         'event: stage\ndata: {"stage":"检索 1 篇论文","index":2}\n\n',
         'event: stage\ndata: {"stage":"生成回答","index":3}\n\n',
+        'event: delta\ndata: {"text":"旧草稿碎片","reset":false}\n\n',
+        'event: delta\ndata: {"text":"共招募 28 名参与者，","reset":true}\n\n',
+        'event: delta\ndata: {"text":"表格记录为 112。","reset":false}\n\n',
         'event: stage\ndata: {"stage":"核对原文引文与数值","index":4}\n\n',
         `event: result\ndata: ${JSON.stringify(result)}\n\n`,
       ]);
@@ -1226,6 +1271,13 @@ try {
 
   const lastMsg = doc.getElementById("messages").lastElementChild;
   assert.ok(lastMsg);
+  const traceEl = lastMsg.querySelector(".rag-trace");
+  assert.ok(traceEl);
+  assert.match(traceEl.querySelector(".rag-trace-summary").textContent, /检索诊断.*单篇混合检索 \+ 精排/);
+  assert.match(traceEl.textContent, /participant count and dev NOINFO/);
+  assert.equal(traceEl.querySelector(".rag-trace-delta-up").textContent, "↑3");
+  const tracePageLink = traceEl.querySelector(".rag-trace-page-link");
+  assert.ok(tracePageLink);
   const splitLinks = lastMsg.querySelectorAll(".claim-source a");
   assert.equal(splitLinks.length, 2);
 
@@ -1637,6 +1689,16 @@ try {
   doc.getElementById("room").click();
   assert.equal(runtimePopover.hidden, true);
   assert.equal(modelStatusBtn.getAttribute("aria-expanded"), "false");
+  // Direct test of incremental delta draft rendering -> reset -> finalize via renderStreamDelta
+  const { renderStreamDelta } = await import(new URL("./qa.js", pathToFileURL(mainJsPath).href).href);
+  const draftHost = doc.createElement("div");
+  renderStreamDelta(draftHost, { text: "草稿第一段", reset: false });
+  assert.match(draftHost.textContent, /实时草稿 · 待核对原文/);
+  assert.match(draftHost.querySelector(".stream-draft-content").textContent, /草稿第一段/);
+  renderStreamDelta(draftHost, { text: "新草稿", reset: true });
+  assert.equal(draftHost.querySelector(".stream-draft-content").textContent, "新草稿");
+  renderStreamDelta(draftHost, { text: "追加内容", reset: false });
+  assert.equal(draftHost.querySelector(".stream-draft-content").textContent, "新草稿追加内容");
 } catch (err) {
   uncaughtErrors.push(err?.stack || String(err));
 } finally {

@@ -1,8 +1,11 @@
 import re
 from collections.abc import Callable
 from functools import partial
+from threading import Event
+from typing import Any
 
 from paper_rag.generation.answer_parser import ValidatedAnswer, combine_cited_answers
+from paper_rag.generation.context_packer import EvidenceBlock, PackedContext
 from paper_rag.generation.prompt_builder import requests_table_evidence
 from paper_rag.generation.query_translation import contains_han
 from paper_rag.pipeline.rag_pipeline import RAGPipeline
@@ -43,6 +46,9 @@ def answer_study_scope(
     question: str,
     *,
     on_stage: Callable[[str], None] | None = None,
+    on_delta: Callable[[str, bool], None] | None = None,
+    on_trace: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: Event | None = None,
 ) -> ValidatedAnswer | None:
     """Answer observed results and study limitations with separately retrieved evidence."""
     if not (_RESULTS.search(question) and _LIMITS.search(question)):
@@ -89,7 +95,7 @@ def answer_study_scope(
             limitations += f"Proposed setting: {proposal}."
         labels = ("Observed results · ", "Limitations and future work · ")
 
-    observations = pipeline.answer(
+    first_result = pipeline.answer(
         paper_id,
         observed,
         cited_claims=True,
@@ -98,13 +104,100 @@ def answer_study_scope(
         if requests_table_evidence(focus)
         else partial(measured_results, human_study=human_study),
         on_stage=on_stage,
-    ).answer
-    boundaries = pipeline.answer(
+        on_delta=on_delta,
+        cancel_event=cancel_event,
+    )
+    if on_delta is not None:
+        on_delta("\n", False)
+    second_result = pipeline.answer(
         paper_id,
         limitations,
         cited_claims=True,
         retrieval_question=None if proposal else _SCOPE_QUERY,
         select_evidence=study_limitations,
         on_stage=on_stage,
-    ).answer
-    return combine_cited_answers(zip(labels, (observations, boundaries), strict=True))
+        on_delta=on_delta,
+        cancel_event=cancel_event,
+    )
+    combined = combine_cited_answers(
+        zip(labels, (first_result.answer, second_result.answer), strict=True)
+    )
+    if on_trace is not None:
+        merged_candidates = list(first_result.ranked_results)
+        seen_ids = {item.chunk.chunk_id for item in merged_candidates}
+        for item in second_result.ranked_results:
+            if item.chunk.chunk_id not in seen_ids:
+                merged_candidates.append(item)
+                seen_ids.add(item.chunk.chunk_id)
+
+        merged_blocks: list[EvidenceBlock] = []
+        block_offset = 0
+        for result_obj in (first_result, second_result):
+            for idx, block in enumerate(
+                result_obj.prepared_prompt.packed_context.selected, start=1
+            ):
+                merged_blocks.append(
+                    EvidenceBlock(
+                        evidence_id=f"E{block_offset + idx}",
+                        retrieval_rank=block.retrieval_rank,
+                        score=block.score,
+                        chunk=block.chunk,
+                        paper_title=block.paper_title,
+                    )
+                )
+            block_offset += len(result_obj.prepared_prompt.packed_context.selected)
+
+        merged_packed = PackedContext(
+            selected=tuple(merged_blocks),
+            text="",
+            token_count=(
+                first_result.prepared_prompt.packed_context.token_count
+                + second_result.prepared_prompt.packed_context.token_count
+            ),
+            budget=(
+                first_result.prepared_prompt.packed_context.budget
+                + second_result.prepared_prompt.packed_context.budget
+            ),
+            candidate_count=len(merged_candidates),
+            oversized_candidates=(
+                first_result.prepared_prompt.packed_context.oversized_candidates
+                + second_result.prepared_prompt.packed_context.oversized_candidates
+            ),
+        )
+
+        def _sum_opt(a: int | None, b: int | None) -> int | None:
+            if a is None and b is None:
+                return None
+            return (a or 0) + (b or 0)
+
+        on_trace(
+            {
+                "mode": "study_scope",
+                "translated_query": " ; ".join(
+                    q
+                    for q in (first_result.retrieval_query, second_result.retrieval_query)
+                    if q
+                ),
+                "candidates": merged_candidates,
+                "packed_context": merged_packed,
+                "prompt_tokens": _sum_opt(
+                    first_result.generation.prompt_tokens,
+                    second_result.generation.prompt_tokens,
+                ),
+                "completion_tokens": _sum_opt(
+                    first_result.generation.completion_tokens,
+                    second_result.generation.completion_tokens,
+                ),
+                "total_tokens": _sum_opt(
+                    first_result.generation.total_tokens,
+                    second_result.generation.total_tokens,
+                ),
+                "retrieval_seconds": (
+                    first_result.retrieval_seconds + second_result.retrieval_seconds
+                ),
+                "generation_seconds": (
+                    first_result.generation_seconds + second_result.generation_seconds
+                ),
+            }
+        )
+    return combined

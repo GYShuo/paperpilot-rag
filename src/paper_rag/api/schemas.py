@@ -121,6 +121,11 @@ class ModelHealthResponse(BaseModel):
     hint: str | None = None
 
 
+class HealthzResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    version: str
+
+
 class ProfileSummary(BaseModel):
     id: str
     label: str
@@ -180,6 +185,53 @@ class TopicReference(BaseModel):
     title: str
 
 
+class TraceCandidateResponse(BaseModel):
+    evidence_id: str | None = None
+    paper_id: str
+    paper_title: str
+    page_number: int
+    kind: Literal["text", "table"] = "text"
+    ocr: bool = False
+    final_rank: int
+    score: float
+    dense_rank: int | None = None
+    bm25_rank: int | None = None
+    initial_rank: int | None = None
+    rerank_score: float | None = None
+    packed: bool = False
+    cited: bool = False
+    preview: str
+
+
+class TraceTimingsResponse(BaseModel):
+    index_ms: float = 0.0
+    retrieval_ms: float = 0.0
+    generation_ms: float = 0.0
+    total_ms: float = 0.0
+
+
+class TraceTokenUsageResponse(BaseModel):
+    context_tokens: int = 0
+    context_budget: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+
+
+class AskTraceResponse(BaseModel):
+    mode: Literal["single", "comparison", "study_scope", "table_arithmetic"]
+    translated_query: str | None = None
+    embedding_model: str | None = None
+    reranker_enabled: bool = False
+    reranker_model: str | None = None
+    reranker_top_n: int | None = None
+    candidate_count: int = 0
+    packed_count: int = 0
+    timings: TraceTimingsResponse = Field(default_factory=TraceTimingsResponse)
+    tokens: TraceTokenUsageResponse = Field(default_factory=TraceTokenUsageResponse)
+    candidates: list[TraceCandidateResponse] = Field(default_factory=list)
+
+
 class AskResponse(BaseModel):
     answerable: bool
     answer: str
@@ -194,6 +246,9 @@ class AskResponse(BaseModel):
     resolved_question: str | None = None
     calculations: list[CalculationStep] = Field(default_factory=list)
     comparison_note: str | None = None
+    trace: AskTraceResponse | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ReadingHistoryEntry(BaseModel):
